@@ -27,6 +27,8 @@ var define_BDIX_CATALOG_default = { hosts: ["http://172.16.50.14", "http://172.1
 
 // src/bdix-dhakaflix/constants.js
 var DEBUG = false;
+var TMDB_API_KEY = "e80ea2a38c45dc7aaccf08b1babcd3a7";
+var FALLBACK_TMDB_KEY = "e6333b32409e02a4a6eba6fb7ff866bb";
 var USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 var REQUEST_TIMEOUT_MS = 2500;
 var TMDB_TIMEOUT_MS = 2500;
@@ -604,11 +606,26 @@ function fetchShard(subDir, shardKey) {
     const shardPath = `${subDir}/${shardKey}.json`;
     if (catalog) {
       const local = catalog.shards[shardPath];
-      if (local === void 0) return null;
-      if (local !== null) {
+      if (typeof local === "string") {
         const parsed = JSON.parse(local);
         shardCache.set(cacheKey, parsed);
         return parsed;
+      }
+      if (local === void 0) {
+        const isPartial = false;
+        for (const k in catalog.shards) {
+          if (catalog.shards[k] === null) {
+            break;
+          }
+        }
+        let partial = false;
+        for (const k in catalog.shards) {
+          if (catalog.shards[k] === null) {
+            partial = true;
+            break;
+          }
+        }
+        if (!partial) return null;
       }
     }
     let data = yield fetchIndexJson(`${PRIMARY_INDEX_BASE}/${shardPath}`, 3500);
@@ -1066,6 +1083,29 @@ function fetchDirectoryEntries(server, folderHref, lookup) {
     }
   });
 }
+var NAMED_HTML_ENTITIES = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " "
+};
+function decodeHtmlEntities(input) {
+  if (typeof input !== "string" || input.indexOf("&") === -1) return input || "";
+  return input.replace(/&(#[xX][0-9a-fA-F]+|#\d+|[a-zA-Z][a-zA-Z0-9]+);/g, (full, code) => {
+    if (code.charAt(0) === "#") {
+      const hex = code.charAt(1) === "x" || code.charAt(1) === "X";
+      const num = parseInt(code.slice(hex ? 2 : 1), hex ? 16 : 10);
+      if (isNaN(num) || num <= 0 || num > 1114111) return full;
+      if (num <= 65535) return String.fromCharCode(num);
+      const offset = num - 65536;
+      return String.fromCharCode(55296 + (offset >> 10), 56320 + (offset & 1023));
+    }
+    const named = NAMED_HTML_ENTITIES[code.toLowerCase()];
+    return named !== void 0 ? named : full;
+  });
+}
 function parseDirectoryHtml(html, baseHref) {
   const folders = [];
   const files = [];
@@ -1078,8 +1118,8 @@ function parseDirectoryHtml(html, baseHref) {
     const isFolder = /alt=["']folder["']/i.test(trContent) || /class=["'][^"']*folder[^"']*["']/i.test(trContent);
     const aMatch = trContent.match(/<a[^>]+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/i);
     if (!aMatch) continue;
-    const rawHref = aMatch[1];
-    const rawText = aMatch[2].replace(/<[^>]+>/g, "").trim();
+    const rawHref = decodeHtmlEntities(aMatch[1]);
+    const rawText = decodeHtmlEntities(aMatch[2].replace(/<[^>]+>/g, "").trim());
     if (rawText === ".." || rawText === "../" || rawText.toLowerCase() === "parent directory" || rawHref === "../" || rawHref.endsWith("/../") || rawHref === baseHref) {
       continue;
     }
@@ -1106,8 +1146,8 @@ function parseDirectoryHtml(html, baseHref) {
     const aRegex = /<a[^>]+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
     let aMatch;
     while ((aMatch = aRegex.exec(html)) !== null) {
-      const rawHref = aMatch[1];
-      const rawText = aMatch[2].replace(/<[^>]+>/g, "").trim();
+      const rawHref = decodeHtmlEntities(aMatch[1]);
+      const rawText = decodeHtmlEntities(aMatch[2].replace(/<[^>]+>/g, "").trim());
       if (rawText === ".." || rawText === "../" || rawText.toLowerCase() === "parent directory" || rawHref === "../" || rawHref.endsWith("/../")) {
         continue;
       }
@@ -1297,8 +1337,6 @@ function matchesEpisodeFile(name, season, episode, inSeason = false) {
 }
 
 // src/bdix-dhakaflix/index.js
-var TMDB_API_KEY = "e80ea2a38c45dc7aaccf08b1babcd3a7";
-var FALLBACK_TMDB_KEY = "e6333b32409e02a4a6eba6fb7ff866bb";
 function getStreams(tmdbId, mediaType = "movie", season = null, episode = null) {
   return __async(this, null, function* () {
     const lookup = new Lookup();
