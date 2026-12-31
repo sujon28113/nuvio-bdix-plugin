@@ -12,6 +12,7 @@ const { EventEmitter } = require("events");
 
 const {
   loadHosts,
+  loadServerRoots,
   loadTmdbKey,
   ROOT_DIR,
   DEFAULT_ROOT
@@ -53,7 +54,9 @@ function saveStatus() {
 }
 
 function updateStatus(patch) {
-  Object.assign(currentStatus, patch);
+  for (const key of Object.keys(patch)) {
+    if (patch[key] !== undefined) currentStatus[key] = patch[key];
+  }
   currentStatus.lastUpdatedAt = new Date().toISOString();
   saveStatus();
   bus.emit("update", currentStatus);
@@ -92,15 +95,40 @@ async function runSyncPipeline(options = {}) {
     const cacheData = readJsonFile(CACHE_FILE, { tmdbMatches: {}, processedFolders: {}, fileSizes: {} });
 
     // 2. Crawl
+    const serverRoots = loadServerRoots(hosts.length);
     const crawler = new Crawler({
       hosts,
+      serverRoots,
       apiKey: tmdbKey,
       cacheData,
       queue,
       isCancelled: () => controller.signal.aborted,
       onProgress: (evt) => {
+        if (evt.phase === "crawling_error" && evt.url) {
+          log(`⚠️  Network error: ${evt.url} (${evt.reason})`);
+          return;
+        }
+        if (evt.phase === "probe_complete" && Array.isArray(evt.probeResults)) {
+          for (const p of evt.probeResults) {
+            log(p.ok ? `✅ ${p.host} reachable (${p.detail})` : `❌ ${p.host} unreachable (${p.detail})`);
+          }
+          if (evt.reachableCount === 0) {
+            log("❌ No BDIX host is reachable. Your phone is probably not on a BDIX network (or the servers are down).");
+          }
+          return;
+        }
+        if (evt.phase === "crawling" && evt.category) {
+          updateStatus({
+            state: "crawling",
+            progress: evt.progress || 0,
+            stats: evt.stats,
+            current: { server: evt.server, category: evt.category }
+          });
+          return;
+        }
         updateStatus({
-          state: evt.phase === "completed" ? "finalizing" : evt.phase,
+          state: evt.phase === "completed" ? "finalizing" : evt.phase === "probing" ? "starting" : (evt.phase || "starting"),
+          progress: evt.progress != null ? evt.progress : undefined,
           stats: evt.stats
         });
       }
@@ -112,6 +140,13 @@ async function runSyncPipeline(options = {}) {
     if (controller.signal.aborted) {
       log("🛑 Sync cancelled by user.");
       updateStatus({ state: "idle" });
+      return;
+    }
+
+    const reachableCount = (results.probeResults || []).filter((p) => p.ok).length;
+    if (reachableCount === 0) {
+      log("❌ No BDIX host reachable — aborting sync. Connect to a BDIX network (Wi-Fi) and tap Sync again.");
+      updateStatus({ state: "error", error: "No BDIX hosts reachable", stats: results.stats });
       return;
     }
 

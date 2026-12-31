@@ -125,6 +125,10 @@ function mockFetchImpl(input, options) {
         }
         return;
       }
+      if (options && options.method === "HEAD") {
+        resolve({ ok: true, status: 200, headers: { get: () => null } });
+        return;
+      }
       // h5ai POST — echo back matching items from the tree
       let bodyObj = {};
       try { if (options && options.body) bodyObj = JSON.parse(options.body); } catch (e) {}

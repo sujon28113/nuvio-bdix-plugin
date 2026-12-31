@@ -69,6 +69,8 @@ class Crawler {
     this.fetchImpl = options.fetchImpl || ((...args) => fetch(...args));
     this.onProgress = options.onProgress || (() => {});
     this.isCancelled = options.isCancelled || (() => false);
+    this.totalSteps = 17; // 6 (server 14) + 4 (server 12) + 3 (server 7) + 4 (server 9)
+    this.doneSteps = 0;
 
     // Accumulated results:
     // movies: Map<tmdbId, Array<[hostIndex, relativePath, quality, size]>>
@@ -90,8 +92,11 @@ class Crawler {
   async fetchH5aiDirectory(host, folderHref) {
     if (this.isCancelled()) return { folders: [], files: [] };
     const cleanHref = folderHref.endsWith("/") ? folderHref : `${folderHref}/`;
-    // h5ai POSTs go to the server root (e.g. http://host/), carrying the target href in the body.
-    const postUrl = `${host.replace(/\/+$/, "")}/`;
+    // h5ai expects the POST on the server's mounted folder (e.g.
+    // http://172.16.50.14/DHAKA-FLIX-14/), not on the bare origin.
+    const firstSegment = cleanHref.split("/").filter(Boolean)[0];
+    const mountPath = firstSegment ? `/${firstSegment}/` : "/";
+    const postUrl = `${host.replace(/\/+$/, "")}${mountPath}`;
 
     const controller = typeof AbortController === "function" ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), this.timeoutMs) : null;
@@ -101,6 +106,7 @@ class Crawler {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
+          "Referer": postUrl,
           "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
         },
         body: JSON.stringify({
@@ -111,9 +117,21 @@ class Crawler {
       });
       if (timer) clearTimeout(timer);
 
-      if (!res || !res.ok) return { folders: [], files: [] };
-      const data = await res.json();
-      if (!data || !Array.isArray(data.items)) return { folders: [], files: [] };
+      if (!res || !res.ok) {
+        this.logFetchError(postUrl, `HTTP ${res ? res.status : "no-response"}`);
+        return { folders: [], files: [] };
+      }
+      let data;
+      try {
+        data = await res.json();
+      } catch (parseErr) {
+        this.logFetchError(postUrl, "invalid JSON response");
+        return { folders: [], files: [] };
+      }
+      if (!data || !Array.isArray(data.items)) {
+        this.logFetchError(postUrl, "unexpected response shape");
+        return { folders: [], files: [] };
+      }
 
       const normalizedTarget = safeDecode(cleanHref).replace(/\/+$/, "");
       const folders = [];
@@ -192,8 +210,64 @@ class Crawler {
     this.onProgress({
       phase,
       stats: { ...this.stats },
+      progress: Math.min(100, Math.round((this.doneSteps / this.totalSteps) * 100)),
+      stepsDone: this.doneSteps,
+      stepsTotal: this.totalSteps,
       ...details
     });
+  }
+
+  tickStep() {
+    this.doneSteps = Math.min(this.totalSteps, this.doneSteps + 1);
+  }
+
+  /** Logs a fetch problem at most once per URL so the dashboard shows real errors. */
+  logFetchError(url, reason) {
+    if (!this._fetchErrors) this._fetchErrors = new Set();
+    const key = `${url}|${reason}`;
+    if (this._fetchErrors.has(key)) return;
+    this._fetchErrors.add(key);
+    console.warn(`[crawler] ${url} -> ${reason}`);
+    this.report("crawling_error", { url, reason });
+  }
+
+  /**
+   * Quick reachability probe for every host. Returns the hosts that answered.
+   * Uses HEAD on the server's mount path with a short timeout.
+   */
+  async probeHosts(roots) {
+    const mounts = roots || [
+      "/DHAKA-FLIX-14/",
+      "/DHAKA-FLIX-12/",
+      "/DHAKA-FLIX-7/",
+      "/DHAKA-FLIX-9/"
+    ];
+    const results = [];
+    for (let i = 0; i < this.hosts.length; i++) {
+      if (this.isCancelled()) break;
+      const host = this.hosts[i];
+      const mount = mounts[i] || mounts[i % mounts.length] || "/";
+      const url = `${host.replace(/\/+$/, "")}${mount}`;
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 1500) : null;
+      let ok = false;
+      let detail = "";
+      try {
+        const res = await this.fetchImpl(url, {
+          method: "HEAD",
+          headers: { "User-Agent": "Mozilla/5.0" },
+          signal: controller ? controller.signal : undefined
+        });
+        if (timer) clearTimeout(timer);
+        ok = !!(res && res.ok);
+        detail = res ? `HTTP ${res.status}` : "no response";
+      } catch (err) {
+        if (timer) clearTimeout(timer);
+        detail = err && err.name === "AbortError" ? "timeout" : err.message || "error";
+      }
+      results.push({ host, mount, ok, detail });
+    }
+    return results;
   }
 
   // ---------------------------------------------------------------------------
@@ -400,6 +474,7 @@ class Crawler {
           if (this.isFolderProcessed(hostIndex, showFolder.href)) continue;
           await this.processTvShowFolder(hostIndex, showFolder);
         }
+        this.tickStep();
         if (this.isSample) break;
         continue;
       }
@@ -447,6 +522,7 @@ class Crawler {
         this.markFolderProcessed(hostIndex, folder.href);
       });
 
+      this.tickStep();
       if (this.isSample) break;
     }
   }
@@ -479,6 +555,7 @@ class Crawler {
         await this.processTvShowFolder(hostIndex, showFolder);
       }
 
+      this.tickStep();
       if (this.isSample) break;
     }
   }
@@ -522,6 +599,7 @@ class Crawler {
         this.markFolderProcessed(hostIndex, folder.href);
       });
 
+      this.tickStep();
       if (this.isSample) break;
     }
   }
@@ -564,21 +642,28 @@ class Crawler {
         }
       }
 
+      this.tickStep();
       if (this.isSample) break;
     }
   }
 
   async run() {
+    this.report("probing");
+    const probeResults = await this.probeHosts(this.serverRoots);
+    const reachable = probeResults.filter((p) => p.ok);
+    this.report("probe_complete", { probeResults, reachableCount: reachable.length });
+
     this.report("starting");
     await this.crawlServer14();
     await this.crawlServer12();
     await this.crawlServer7();
     await this.crawlServer9();
-    this.report("completed");
+    this.report("completed", { progress: 100 });
     return {
       movies: this.catalogMovies,
       tv: this.catalogTv,
-      stats: { ...this.stats }
+      stats: { ...this.stats },
+      probeResults
     };
   }
 }
