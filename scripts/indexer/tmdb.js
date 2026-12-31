@@ -163,7 +163,8 @@ class TmdbMatcher {
       }
 
       const exactBonus = exact ? 0.15 : 0;
-      const languageBonus = language && item.original_language === language ? 0.15 : 0;
+      const languageMatches = language === item.original_language || (language === "zh" && item.original_language === "cn");
+      const languageBonus = language && languageMatches ? 0.15 : 0;
       ranked.push({
         id: item.id,
         title: resultTitle,
@@ -219,7 +220,7 @@ class TmdbMatcher {
   }
 
   cacheKey(type, title, year, language) {
-    return `v2:${type}:${String(title).toLowerCase().trim()}:${year || ""}:${language}`;
+    return `v3:${type}:${String(title).toLowerCase().trim()}:${year || ""}:${language}`;
   }
 
   readCache(key) {
@@ -269,11 +270,12 @@ class TmdbMatcher {
     }
   }
 
-  resolve(primary, alternatives, type, language = "") {
+  resolve(primary, alternatives, type, language = "", feature = false) {
     const year = primary.year || alternatives.find((candidate) => candidate.year)?.year || null;
     const seen = new Set();
     const originals = [primary, ...alternatives].map(({ title }) => title);
     const variants = originals.flatMap((title) => [
+      title?.match(/\bthe movie\s*[:–—-]\s*(.+)$/i)?.[1],
       title?.replace(/\s*[-–—:]\s*/g, " "), title?.replace(/\s+\([^)]*\)\s*$/, "")
     ]);
     const titles = [...originals, ...variants].filter((title) => {
@@ -282,15 +284,15 @@ class TmdbMatcher {
       seen.add(key);
       return true;
     }).slice(0, 3);
-    const key = JSON.stringify([type, year, language, titles]);
+    const key = JSON.stringify([type, year, language, feature, titles]);
     if (!this.resolving.has(key)) {
-      const task = this.searchVariants(titles, year, type, language).finally(() => this.resolving.delete(key));
+      const task = this.searchVariants(titles, year, type, language, feature).finally(() => this.resolving.delete(key));
       this.resolving.set(key, task);
     }
     return this.resolving.get(key);
   }
 
-  async searchVariants(titles, year, type, language) {
+  async searchVariants(titles, year, type, language, feature) {
     const first = await this.matchDetailed(titles[0], year, type, language);
     if (first.match || first.transient) return first;
     const outcomes = await Promise.all(titles.slice(1).map((title) => this.matchDetailed(title, year, type, language)));
@@ -300,7 +302,32 @@ class TmdbMatcher {
       .sort((a, b) => b.score - a.score).slice(0, 5);
     if (outcomes.some((outcome) => outcome.transient)) return { ...first, candidates, transient: true };
     if (matches.size === 1 && first.reason !== "ambiguous") return matches.values().next().value;
+    if (type === "movie" && feature && year && first.reason === "ambiguous") {
+      const featureMatch = await this.resolveMovieRuntime(first.candidates, titles[0], year);
+      if (featureMatch) return { ...first, match: featureMatch, reason: "matched" };
+    }
     return { ...first, reason: matches.size > 1 ? "ambiguous" : first.reason, candidates };
+  }
+
+  async resolveMovieRuntime(candidates, title, year) {
+    const exactCandidates = candidates.filter((candidate) => candidate.year === year &&
+      normalizeKeyTitle(candidate.title) === normalizeKeyTitle(title));
+    if (exactCandidates.length < 2 || exactCandidates.length === 5) return null;
+    const key = "feature:" + exactCandidates.map((candidate) => candidate.id).join(",");
+    if (this.cache[key]?.match) return this.cache[key].match;
+    try {
+      const details = await Promise.all(exactCandidates.map(({ id }) => (
+        this.fetchJson(`${this.baseUrl}/movie/${id}?api_key=${this.apiKey}`)
+      )));
+      const features = details.filter((item) => item.runtime >= 60);
+      const shorts = details.filter((item) => item.runtime > 0 && item.runtime <= 40);
+      if (features.length !== 1 || shorts.length + 1 !== details.length) return null;
+      const match = exactCandidates.find((candidate) => candidate.id === features[0].id);
+      if (match) this.cache[key] = { match, checked: Date.now() };
+      return match;
+    } catch {
+      return null;
+    }
   }
 
   async seasonEpisodes(id, season) {

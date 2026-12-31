@@ -161,14 +161,14 @@ class Crawler {
     return [...items].sort((a, b) => (b.time || 0) - (a.time || 0)).slice(0, limit);
   }
 
-  async resolve(type, primary, alternatives, href) {
+  async resolve(type, primary, alternatives, href, feature) {
     const override = this.queue?.getOverrideDecision(type, primary.title, primary.year);
     if (override?.kind === "reject") return { rejected: true };
     if (override?.kind === "accept") {
       this.stats.overriddenItems++;
       return { match: override };
     }
-    const outcome = await this.tmdb.resolve(primary, alternatives, type, sourceLanguage(href));
+    const outcome = await this.tmdb.resolve(primary, alternatives, type, sourceLanguage(href), feature);
     if (outcome.transient) this.stats.metadataErrors++;
     return outcome;
   }
@@ -185,7 +185,8 @@ class Crawler {
     const fromFile = extractTitleAndYear(file.name);
     const fromFolder = extractTitleAndYear(folderName);
     const primary = folderName && !isGenericFolderName(folderName) && fromFolder.title ? fromFolder : fromFile;
-    const outcome = await this.resolve("movie", primary, [fromFile, fromFolder], file.href);
+    const feature = file.size >= 500_000_000 && !/\b(?:short|trailer|teaser)\b/i.test(file.name + " " + folderName);
+    const outcome = await this.resolve("movie", primary, [fromFile, fromFolder], file.href, feature);
     const pendingKey = itemKey("movie", primary.title, primary.year);
     if (outcome.rejected) return LEAF_REFRESH_MS;
     if (outcome.match) {

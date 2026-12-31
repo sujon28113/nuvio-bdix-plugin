@@ -109,6 +109,14 @@ function sourceLanguage(href) {
   const filename = segments.at(-1) || "";
   const match = filename.match(/\b(?:19|20)\d{2}[)\]]?[.\s]+([A-Za-z]+)(?=[.\s]+(?:\d{3,4}p|uncut|ds4k)\b)/i);
   if (match && Object.hasOwn(LANGUAGES, match[1].toLowerCase())) return LANGUAGES[match[1].toLowerCase()];
+  if (/\bdual audio\b/i.test(filename)) {
+    for (const [, tag] of filename.matchAll(/\[([^\]]+)\]/g)) {
+      const languages = [...new Set((tag.toLowerCase().match(/[a-z]+/g) || [])
+        .filter((word) => Object.hasOwn(LANGUAGES, word)).map((word) => LANGUAGES[word]))];
+      // Hindi dubs often retain one other audio track.
+      if (languages.length === 2 && languages.includes("hi")) return languages.find((language) => language !== "hi");
+    }
+  }
   return "";
 }
 

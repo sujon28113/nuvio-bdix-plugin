@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "entries": {
+    "movie:39 avengers endgame encore:2026": {
+      "tmdbId": 299534,
+      "title": "Avengers: Endgame",
+      "year": "2019",
+      "source": "https://www.disneyplus.com/explore/articles/avengers-endgame-encore"
+    },
+    "movie:avengers endgame encore:2026": {
+      "tmdbId": 299534,
+      "title": "Avengers: Endgame",
+      "year": "2019",
+      "source": "https://www.disneyplus.com/explore/articles/avengers-endgame-encore"
+    },
+    "movie:goynar baksho:2013": {
+      "tmdbId": 213763,
+      "title": "The Jewellery Box",
+      "year": "2013",
+      "source": "https://www.themoviedb.org/movie/213763"
+    }
+  }
+}

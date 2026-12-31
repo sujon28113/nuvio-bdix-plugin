@@ -38,7 +38,7 @@ async function syncCatalog({
     const queue = new CatalogQueue({
       pendingFile: path.join(cacheDir, "indexer-pending.json"),
       unresolvedFile: path.join(indexDir, "unresolved.json"),
-      overridesFile: path.join(indexDir, "overrides.json")
+      overridesFile: path.join(ROOT_DIR, "index", "overrides.json")
     }).load();
     const indexed = readIndexedPaths(indexDir);
     const cacheFile = path.join(cacheDir, "indexer-cache.json");

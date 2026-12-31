@@ -22,7 +22,9 @@ const reads = [];
 const set = (href, children) => tree.set(href, children);
 set(mount, [folder(movies), folder(tv)]);
 set(movies, [folder(year)]);
-set(year, [folder(dune), video(year, "12th Fail (2023) 1080p.mkv")]);
+const feature = { ...video(year, "Sample Film (2024) 1080p.mkv"), size: 850_000_000 };
+const regional = video(year, "Regional Film (2024) 720p [Dual Audio][Hindi 2.0+Tamil 2.0].mkv");
+set(year, [folder(dune), video(year, "12th Fail (2023) 1080p.mkv"), feature, regional]);
 set(dune, fileSizes);
 set(tv, [folder(show)]);
 set(show, [folder(season), folder(specials)]);
@@ -37,7 +39,15 @@ const metadata = {
   "dune part two": { id: 872585, title: "Dune: Part Two", release_date: "2024-03-01" },
   "12th fail": { id: 1163258, title: "12th Fail", release_date: "2023-10-27" },
   "known series": { id: 8888, name: "Known Series", first_air_date: "2024-01-01" },
-  "new film": { id: 9999, title: "New Film", release_date: "2024-01-01" }
+  "new film": { id: 9999, title: "New Film", release_date: "2024-01-01" },
+  "sample film": [
+    { id: 5551, title: "Sample Film", release_date: "2024-02-01" },
+    { id: 5552, title: "Sample Film", release_date: "2024-06-01" }
+  ],
+  "regional film": [
+    { id: 5561, title: "Regional Film", release_date: "2024-04-01", original_language: "ta" },
+    { id: 5562, title: "Regional Film", release_date: "2024-04-01", original_language: "ml" }
+  ]
 };
 
 const server = http.createServer(async (req, res) => {
@@ -46,7 +56,12 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname.startsWith("/3/search/")) {
     const query = url.searchParams.get("query").toLowerCase();
     const result = metadata[query];
-    res.end(JSON.stringify({ results: result ? [result] : [] }));
+    res.end(JSON.stringify({ results: result ? [result].flat() : [] }));
+    return;
+  }
+  if (url.pathname.startsWith("/3/movie/")) {
+    const id = Number(url.pathname.split("/").at(-1));
+    res.end(JSON.stringify({ id, runtime: id === 5551 ? 100 : 12 }));
     return;
   }
   if (url.pathname === "/3/tv/8888/season/1") {
@@ -77,14 +92,16 @@ async function main() {
 
   const run = (options = {}) => syncCatalog({ log() {}, ...options });
   const full = await run({ mode: "full" });
-  assert.equal(full.meta.totalMovies, 2);
+  assert.equal(full.meta.totalMovies, 4);
+  assert.ok(shard("m", 5551), "feature runtime distinguished the movie from a short");
+  assert.ok(shard("m", 5561), "the retained original audio identified the Tamil release");
   assert.equal(full.stats.directoryErrors, 1);
   assert.deepEqual(shard("m", 872585).map((entry) => entry[2]), ["1080p", "720p"]);
   assert.ok(shard("t", 8888)["0-2"]);
   assert.equal(shard("t", 8888)["1-1"], undefined);
 
   failSeason = false;
-  set(year, [folder(dune), video(year, "12th Fail (2023) 1080p.mkv"), video(year, "New Film (2024).mkv")]);
+  set(year, [...tree.get(year), video(year, "New Film (2024).mkv")]);
   set(tv, [folder(show), folder(tv + "Rival Series/")]);
   set(tv + "Rival Series/", [video(tv + "Rival Series/", "Rival Series S01E04.mkv")]);
   reads.length = 0;
