@@ -6,7 +6,7 @@
  * - Returns ranked candidates so unresolved titles can be handed to AI/search
  */
 
-const { sleep } = require("./util");
+const { normalizeKeyTitle, sleep } = require("./util");
 
 const DEFAULT_MIN_INTERVAL_MS = 45;
 
@@ -22,6 +22,10 @@ class TmdbMatcher {
     this.logger = options.logger || console;
     this._nextAt = 0;
     this._queue = Promise.resolve();
+    this.inFlight = new Map();
+    this.resolving = new Map();
+    this.seasons = new Map();
+    this.authError = null;
     this.stats = { requests: 0, cacheHits: 0, transientErrors: 0 };
   }
 
@@ -62,12 +66,13 @@ class TmdbMatcher {
   async fetchJson(url) {
     let lastError = null;
     for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+      await this.rateLimit();
+      if (this.authError) throw this.authError;
       const controller = typeof AbortController === "function" ? new AbortController() : null;
       const timer = controller ? setTimeout(() => controller.abort(), this.timeoutMs) : null;
       try {
         this.stats.requests++;
         const res = await this.fetchImpl(url, controller ? { signal: controller.signal } : {});
-        if (timer) clearTimeout(timer);
 
         if (res.status === 429) {
           const retryAfter = parseInt((res.headers && res.headers.get && res.headers.get("Retry-After")) || "2", 10);
@@ -76,24 +81,29 @@ class TmdbMatcher {
         }
         if (!res.ok) {
           lastError = new Error(`TMDB HTTP ${res.status}`);
+          if (res.status === 401 || res.status === 403) {
+            this.authError = lastError;
+            throw lastError;
+          }
           if (res.status >= 500) {
             await sleep(250 * (attempt + 1));
             continue;
           }
           // 4xx other than 429: likely invalid key or bad query; treat as transient
           // so a misconfigured key never poisons the match cache.
-          const err = new Error(lastError.message);
-          err.transient = true;
-          throw err;
+          lastError.noRetry = true;
+          throw lastError;
         }
         return await res.json();
       } catch (err) {
-        if (timer) clearTimeout(timer);
         lastError = err;
+        if (this.authError || err.noRetry) throw err;
         if (attempt < this.maxRetries) {
           await sleep(250 * (attempt + 1));
           continue;
         }
+      } finally {
+        if (timer) clearTimeout(timer);
       }
     }
     const err = new Error(lastError ? lastError.message : "TMDB request failed");
@@ -112,17 +122,37 @@ class TmdbMatcher {
       if (year) url += `&first_air_date_year=${year}`;
     }
     const data = await this.fetchJson(url);
-    return data && Array.isArray(data.results) ? data.results : [];
+    if (!Array.isArray(data?.results)) throw new Error("Invalid TMDB search response");
+    return data.results;
   }
 
-  scoreResults(results, targetTitle, targetYear, type) {
+  async searchAliases(results, title, year, type, language) {
+    const shortList = this.scoreResults(results, title, year, type, language)
+      .filter((candidate) => candidate.year === year && candidate.titleSim >= 0.25)
+      .slice(0, 2);
+    if (!shortList.length) return null;
+    const withAliases = await Promise.all(shortList.map(async ({ id }) => {
+      const url = `${this.baseUrl}/${type}/${id}/alternative_titles?api_key=${this.apiKey}`;
+      const response = await this.fetchJson(url);
+      const aliases = (response.titles || response.results || []).map((item) => item.title);
+      return { ...results.find((item) => item.id === id), aliases };
+    }));
+    const ranked = this.scoreResults(withAliases, title, year, type, language);
+    if (!ranked.some((item) => item.exact)) return null;
+    return this.decide(ranked, year);
+  }
+
+  scoreResults(results, targetTitle, targetYear, type, language = "") {
     const ranked = [];
     for (const item of results) {
       if (!item || item.id == null) continue;
       const resultTitle = type === "movie" ? item.title : item.name;
       const releaseDate = type === "movie" ? item.release_date : item.first_air_date;
       const resultYear = releaseDate ? String(releaseDate).split("-")[0] : null;
-      const titleSim = this.computeSimilarity(targetTitle, resultTitle);
+      const originalTitle = type === "movie" ? item.original_title : item.original_name;
+      const names = [resultTitle, originalTitle, ...(item.aliases || [])].filter(Boolean);
+      const exact = names.some((name) => normalizeKeyTitle(targetTitle) === normalizeKeyTitle(name));
+      const titleSim = exact ? 1 : Math.max(0, ...names.map((name) => this.computeSimilarity(targetTitle, name)));
 
       let yearBonus = 0;
       if (targetYear && resultYear) {
@@ -132,12 +162,15 @@ class TmdbMatcher {
         else yearBonus = -0.4;
       }
 
+      const exactBonus = exact ? 0.15 : 0;
+      const languageBonus = language && item.original_language === language ? 0.15 : 0;
       ranked.push({
         id: item.id,
         title: resultTitle,
         year: resultYear,
+        exact,
         titleSim,
-        totalScore: titleSim + yearBonus
+        totalScore: titleSim + yearBonus + exactBonus + languageBonus
       });
     }
     ranked.sort((a, b) => b.totalScore - a.totalScore || b.titleSim - a.titleSim);
@@ -147,7 +180,6 @@ class TmdbMatcher {
   /** Turns ranked candidates into a decision + unresolved reason. */
   decide(ranked, targetYear) {
     const candidates = ranked
-      .filter((c) => c.titleSim >= 0.35)
       .slice(0, 5)
       .map((c) => ({
         id: c.id,
@@ -159,7 +191,10 @@ class TmdbMatcher {
     const top = ranked[0];
     if (!top) return { match: null, reason: "no_results", candidates: [] };
 
-    if (top.titleSim < 0.5) return { match: null, reason: "low_similarity", candidates };
+    const nearYear = !!(targetYear && top.year && Math.abs(Number(targetYear) - Number(top.year)) <= 1);
+    if (!top.exact && (!nearYear || top.titleSim < 0.8)) {
+      return { match: null, reason: "low_similarity", candidates };
+    }
 
     if (targetYear && top.year) {
       const diff = Math.abs(parseInt(targetYear, 10) - parseInt(top.year, 10));
@@ -170,9 +205,8 @@ class TmdbMatcher {
     if (
       second &&
       second.id !== top.id &&
-      top.titleSim >= 0.9 &&
-      second.titleSim >= 0.9 &&
-      Math.abs(top.totalScore - second.totalScore) <= 0.01
+      second.titleSim >= 0.75 &&
+      top.totalScore - second.totalScore < 0.12
     ) {
       return { match: null, reason: "ambiguous", candidates };
     }
@@ -184,87 +218,102 @@ class TmdbMatcher {
     };
   }
 
-  cacheKey(type, title, year) {
-    return `${type}:${String(title).toLowerCase().trim()}:${year || ""}`;
+  cacheKey(type, title, year, language) {
+    return `v2:${type}:${String(title).toLowerCase().trim()}:${year || ""}:${language}`;
   }
 
   readCache(key) {
-    if (!Object.prototype.hasOwnProperty.call(this.cache, key)) return undefined;
     const value = this.cache[key];
-    // Backwards compatibility with the old cache format (match object or null).
-    if (value == null) return { match: null, reason: "no_results", candidates: [] };
-    if (typeof value === "object" && value.id != null) {
-      return {
-        match: { id: value.id, title: value.title, year: value.year || null },
-        reason: "matched",
-        candidates: []
-      };
-    }
-    return value;
+    if (value?.checked && (value.match || Date.now() - value.checked < 24 * 60 * 60 * 1000)) return value;
   }
 
-  async matchDetailed(title, year, type = "movie") {
-    if (!title || !title.trim()) {
-      return { match: null, reason: "no_title", candidates: [], transient: true };
-    }
+  async matchDetailed(title, year, type = "movie", language = "") {
+    if (!title || !title.trim()) return { match: null, reason: "no_title", candidates: [] };
     const cleanYear = year && /^\d{4}$/.test(String(year)) ? String(year) : null;
-    const key = this.cacheKey(type, title, cleanYear);
+    const key = this.cacheKey(type, title, cleanYear, language);
     const cached = this.readCache(key);
     if (cached !== undefined) {
       this.stats.cacheHits++;
       return { ...cached, cached: true };
     }
 
-    let transient = false;
-    let results = [];
-    let usedFallback = false;
+    if (!this.inFlight.has(key)) {
+      const task = this.search(title, cleanYear, type, language).then((outcome) => {
+        if (!outcome.transient) this.cache[key] = { ...outcome, checked: Date.now() };
+        return outcome;
+      }).finally(() => this.inFlight.delete(key));
+      this.inFlight.set(key, task);
+    }
+    return this.inFlight.get(key);
+  }
+
+  async search(title, year, type, language) {
     try {
-      await this.rateLimit();
-      results = await this.searchRaw(title, cleanYear, type);
-      if (results.length === 0 && cleanYear) {
-        usedFallback = true;
-        await this.rateLimit();
-        results = await this.searchRaw(title, null, type);
+      if (this.authError) throw this.authError;
+      let results = await this.searchRaw(title, year, type);
+      let outcome = this.decide(this.scoreResults(results, title, year, type, language), year);
+      if (!outcome.match && year) {
+        const broader = await this.searchRaw(title, null, type);
+        results = [...new Map([...results, ...broader].map((item) => [item.id, item])).values()];
+        outcome = this.decide(this.scoreResults(results, title, year, type, language), year);
+        if (outcome.reason === "low_similarity") {
+          const alternative = await this.searchAliases(results, title, year, type, language);
+          if (alternative?.match) outcome = alternative;
+        }
       }
-    } catch (err) {
-      transient = true;
-      this.stats.transientErrors++;
-      if (this.logger && this.logger.warn) {
-        this.logger.warn(`[TMDB] Transient failure for "${title}": ${err.message}`);
-      }
-    }
-
-    if (transient) {
-      return {
-        match: null,
-        reason: "tmdb_error",
-        candidates: [],
-        transient: true
-      };
-    }
-
-    if (results.length === 0) {
-      const outcome = {
-        match: null,
-        reason: "no_results",
-        candidates: [],
-        usedFallback
-      };
-      this.cache[key] = outcome;
       return outcome;
+    } catch (err) {
+      this.stats.transientErrors++;
+      if (this.stats.transientErrors <= 3) this.logger.warn?.(`[TMDB] ${err.message}`);
+      return { match: null, reason: "tmdb_error", candidates: [], transient: true };
     }
+  }
 
-    const ranked = this.scoreResults(results, title, cleanYear, type);
-    const outcome = this.decide(ranked, cleanYear);
-    if (usedFallback) outcome.usedFallback = true;
+  resolve(primary, alternatives, type, language = "") {
+    const year = primary.year || alternatives.find((candidate) => candidate.year)?.year || null;
+    const seen = new Set();
+    const originals = [primary, ...alternatives].map(({ title }) => title);
+    const variants = originals.flatMap((title) => [
+      title?.replace(/\s*[-–—:]\s*/g, " "), title?.replace(/\s+\([^)]*\)\s*$/, "")
+    ]);
+    const titles = [...originals, ...variants].filter((title) => {
+      const key = title?.toLowerCase().trim();
+      if (!key || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    }).slice(0, 3);
+    const key = JSON.stringify([type, year, language, titles]);
+    if (!this.resolving.has(key)) {
+      const task = this.searchVariants(titles, year, type, language).finally(() => this.resolving.delete(key));
+      this.resolving.set(key, task);
+    }
+    return this.resolving.get(key);
+  }
 
-    // Only cache definitive decisions. Never cache transient failures.
-    this.cache[key] = {
-      match: outcome.match,
-      reason: outcome.reason,
-      candidates: outcome.candidates
-    };
-    return outcome;
+  async searchVariants(titles, year, type, language) {
+    const first = await this.matchDetailed(titles[0], year, type, language);
+    if (first.match || first.transient) return first;
+    const outcomes = await Promise.all(titles.slice(1).map((title) => this.matchDetailed(title, year, type, language)));
+    const matches = new Map(outcomes.filter((outcome) => outcome.match).map((outcome) => [outcome.match.id, outcome]));
+    const candidates = [...new Map([first, ...outcomes].flatMap((outcome) => outcome.candidates)
+      .sort((a, b) => a.score - b.score).map((candidate) => [candidate.id, candidate])).values()]
+      .sort((a, b) => b.score - a.score).slice(0, 5);
+    if (outcomes.some((outcome) => outcome.transient)) return { ...first, candidates, transient: true };
+    if (matches.size === 1 && first.reason !== "ambiguous") return matches.values().next().value;
+    return { ...first, reason: matches.size > 1 ? "ambiguous" : first.reason, candidates };
+  }
+
+  async seasonEpisodes(id, season) {
+    const key = id + "-" + season;
+    if (!this.seasons.has(key)) {
+      const url = `${this.baseUrl}/tv/${id}/season/${season}?api_key=${this.apiKey}`;
+      const request = this.fetchJson(url).then((data) => data.episodes || []).catch(() => {
+        this.seasons.delete(key);
+        return [];
+      });
+      this.seasons.set(key, request);
+    }
+    return this.seasons.get(key);
   }
 
   async match(title, year, type = "movie") {

@@ -6,201 +6,71 @@
  */
 
 const http = require("http");
-const fs = require("fs");
 const path = require("path");
-const { EventEmitter } = require("events");
-
-const {
-  loadHosts,
-  loadServerRoots,
-  loadTmdbKey,
-  ROOT_DIR,
-  DEFAULT_ROOT
-} = require("./indexer/config");
-const { readJsonFile, writeJsonAtomic, writeShards, writeMeta, ensureDir } = require("./indexer/store");
-const { Crawler } = require("./indexer/crawler");
-const { CatalogQueue } = require("./indexer/queue");
+const { ROOT_DIR } = require("./indexer/config");
+const { writeJsonAtomic } = require("./indexer/store");
+const { syncCatalog } = require("./indexer/sync");
 
 const PORT = process.env.BDIX_RUNNER_PORT || 8787;
-const CACHE_DIR = path.join(ROOT_DIR, ".cache");
-const CACHE_FILE = path.join(CACHE_DIR, "indexer-cache.json");
-const PENDING_FILE = path.join(CACHE_DIR, "indexer-pending.json");
-const INDEX_DIR = path.join(ROOT_DIR, "index");
-const STATUS_FILE = path.join(CACHE_DIR, "runner-status.json");
-
-const bus = new EventEmitter();
+const STATUS_FILE = path.join(ROOT_DIR, ".cache", "runner-status.json");
 let activeJob = null;
-let currentStatus = {
-  state: "idle", // idle, starting, crawling, matching, finalizing, error, completed
-  progress: 0,
-  stats: {},
-  logs: [],
-  lastUpdatedAt: new Date().toISOString()
-};
+let currentStatus = { state: "idle", progress: 0, stats: {}, logs: [], error: null };
 
-function log(msg) {
-  const line = `[${new Date().toLocaleTimeString()}] ${msg}`;
-  console.log(line);
-  currentStatus.logs.push(line);
-  if (currentStatus.logs.length > 200) currentStatus.logs.shift();
-  currentStatus.lastUpdatedAt = new Date().toISOString();
-  saveStatus();
-  bus.emit("update", currentStatus);
-}
-
-function saveStatus() {
-  ensureDir(CACHE_DIR);
+function updateStatus(patch) {
+  Object.assign(currentStatus, patch, { lastUpdatedAt: new Date().toISOString() });
   writeJsonAtomic(STATUS_FILE, currentStatus, true);
 }
 
-function updateStatus(patch) {
-  for (const key of Object.keys(patch)) {
-    if (patch[key] !== undefined) currentStatus[key] = patch[key];
-  }
-  currentStatus.lastUpdatedAt = new Date().toISOString();
-  saveStatus();
-  bus.emit("update", currentStatus);
+function log(msg) {
+  const line = '[' + new Date().toLocaleTimeString() + '] ' + msg;
+  console.log(line);
+  updateStatus({ logs: [...currentStatus.logs, line].slice(-200) });
 }
 
-// ---------------------------------------------------------------------------
-// PIPELINE EXECUTION
-// ---------------------------------------------------------------------------
-async function runSyncPipeline(options = {}) {
-  if (activeJob) throw new Error("A sync job is already running.");
-
+async function runSyncPipeline() {
   const controller = new AbortController();
   activeJob = controller;
-  updateStatus({
-    state: "starting",
-    progress: 0,
-    stats: {},
-    logs: [],
-    error: null
-  });
-
   try {
-    log("🚀 Starting Sync Pipeline...");
-
-    // 1. Setup
-    const hosts = loadHosts();
-    const tmdbKey = loadTmdbKey();
-    if (!tmdbKey) throw new Error("TMDB_API_KEY missing. Configure it in src/bdix-dhakaflix/constants.js");
-
-    const queue = new CatalogQueue({
-      pendingFile: PENDING_FILE,
-      unresolvedFile: path.join(INDEX_DIR, "unresolved.json"),
-      overridesFile: path.join(INDEX_DIR, "overrides.json")
-    }).load();
-
-    const cacheData = readJsonFile(CACHE_FILE, { tmdbMatches: {}, processedFolders: {}, fileSizes: {} });
-
-    // 2. Crawl
-    const serverRoots = loadServerRoots(hosts.length);
-    const crawler = new Crawler({
-      hosts,
-      serverRoots,
-      apiKey: tmdbKey,
-      cacheData,
-      queue,
+    updateStatus({ state: "starting", progress: 0, stats: {}, logs: [], error: null });
+    const result = await syncCatalog({
+      publish: process.env.BDIX_AUTO_PUSH !== "0",
       isCancelled: () => controller.signal.aborted,
-      onProgress: (evt) => {
-        if (evt.phase === "crawling_error" && evt.url) {
-          log(`⚠️  Network error: ${evt.url} (${evt.reason})`);
-          return;
-        }
-        if (evt.phase === "probe_complete" && Array.isArray(evt.probeResults)) {
-          for (const p of evt.probeResults) {
-            log(p.ok ? `✅ ${p.host} reachable (${p.detail})` : `⚠️ ${p.host} unreachable (${p.detail}) — skipping`);
+      log,
+      onProgress(event) {
+        if (event.phase === "probe_complete") {
+          for (const probe of event.probeResults) {
+            log(probe.host + (probe.ok ? " reachable" : " skipped") + " (" + probe.detail + ")");
           }
-          if (evt.reachableCount === 0) {
-            log("❌ No BDIX host is reachable. Connect to BDIX Wi-Fi.");
-          }
-          return;
-        }
-        if (evt.phase === "skipping_host" && evt.host) {
-          log(`⏭️ Skipping server ${evt.server} (${evt.host}) because it is offline.`);
-          return;
-        }
-        if (evt.phase === "crawling" && evt.category) {
+        } else if (event.phase === "crawling_error") {
+          log("Listing failed: " + event.url + " (" + event.reason + ")");
+        } else if (event.phase === "crawling") {
           updateStatus({
-            state: "crawling",
-            progress: evt.progress || 0,
-            stats: evt.stats,
-            current: { server: evt.server, category: evt.category }
+            state: "crawling", progress: event.progress, stats: event.stats,
+            current: { server: event.server, category: event.category }
           });
-          return;
+        } else if (event.phase === "completed") {
+          updateStatus({ state: "finalizing", stats: event.stats });
         }
-        updateStatus({
-          state: evt.phase === "completed" ? "finalizing" : evt.phase === "probing" ? "starting" : (evt.phase || "starting"),
-          progress: evt.progress != null ? evt.progress : undefined,
-          stats: evt.stats
-        });
       }
     });
-
-    log(`Probing ${hosts.length} BDIX hosts...`);
-    const results = await crawler.run();
-
-    if (controller.signal.aborted) {
-      log("🛑 Sync cancelled by user.");
+    if (result.cancelled) {
+      log("Sync cancelled.");
       updateStatus({ state: "idle" });
       return;
     }
-
-    const reachableCount = (results.probeResults || []).filter((p) => p.ok).length;
-    if (reachableCount === 0) {
-      log("❌ No BDIX host reachable — aborting sync. Connect to a BDIX network (Wi-Fi) and tap Sync again.");
-      updateStatus({ state: "error", error: "No BDIX hosts reachable", stats: results.stats });
-      return;
-    }
-
-    // 3. Persist Shards
-    log("💾 Merging and writing shards...");
-    writeShards(INDEX_DIR, results);
-
-    log("📊 Recomputing meta.json...");
-    const meta = writeMeta(INDEX_DIR, hosts);
-
-    // 4. Update Queue & Cache
-    log("📦 Updating unresolved queue and persistent cache...");
-    const unresolvedChanged = queue.save();
-    writeJsonAtomic(CACHE_FILE, cacheData);
-
-    // 5. Auto-publish to GitHub (main) when git is available/configured
-    const autoPush = process.env.BDIX_AUTO_PUSH !== "0";
-    let publish = { pushed: false, skipped: true, reason: "disabled" };
-    if (autoPush) {
-      publish = await publishToGitHub(results.stats, meta);
-    } else {
-      log("⏭️  Auto-push disabled (BDIX_AUTO_PUSH=0).");
-    }
-
-    log("✅ Sync completed successfully.");
-    log(`Stats: ${results.stats.matchedMovies} movies, ${results.stats.matchedTvShows} shows, ${results.stats.matchedTvEpisodes} episodes, unresolved ${queue.pendingCount()}.`);
-    if (unresolvedChanged || queue.pendingCount() > 0) {
-      log("🔔 index/unresolved.json updated. Ask OpenCode to resolve unknowns, then tap Sync again.");
-    }
-    if (publish.pushed) log(`📤 Pushed to GitHub: ${publish.commit || "ok"}`);
-
     updateStatus({
-      state: "completed",
-      progress: 100,
-      stats: results.stats,
-      unresolvedChanged,
-      publish
+      state: "completed", progress: 100,
+      stats: { ...result.stats, unresolvedItems: result.pending },
+      publish: result.publication
     });
-
-  } catch (err) {
-    log(`❌ Error: ${err.message}`);
-    updateStatus({ state: "error", error: err.message });
+  } catch (error) {
+    log("Sync failed: " + error.message);
+    updateStatus({ state: "error", error: error.message });
   } finally {
     activeJob = null;
   }
 }
 
-// ---------------------------------------------------------------------------
-// WEB SERVER
-// ---------------------------------------------------------------------------
 const HTML = `
 <!DOCTYPE html>
 <html lang="en">
@@ -336,56 +206,6 @@ const HTML = `
 </body>
 </html>
 `;
-
-const { spawnSync } = require("child_process");
-
-function runCmd(cmd, args, opts = {}) {
-  const r = spawnSync(cmd, args, { encoding: "utf8", cwd: opts.cwd || ROOT_DIR, env: { ...process.env, ...(opts.env || {}) } });
-  return { ok: r.status === 0, status: r.status, stdout: (r.stdout || "").trim(), stderr: (r.stderr || "").trim() };
-}
-
-async function publishToGitHub(stats, meta) {
-  // Publish via local git when the repo has a configured remote + credentials.
-  // This keeps BDIX traffic local (only HTTPS to GitHub happens here).
-  const git = runCmd("git", ["rev-parse", "--is-inside-work-tree"]);
-  if (!git.ok) {
-    log("ℹ️  No git repo detected; skipping auto-push. (Index files are written locally.)");
-    return { pushed: false, skipped: true, reason: "no-git" };
-  }
-
-  const remote = runCmd("git", ["remote", "get-url", "origin"]);
-  if (!remote.ok || !remote.stdout) {
-    log("ℹ️  No git origin remote configured; skipping auto-push.");
-    return { pushed: false, skipped: true, reason: "no-remote" };
-  }
-
-  // Stage only index artifacts (never cache/pending files)
-  runCmd("git", ["add", "index"]);
-  const diff = runCmd("git", ["diff", "--cached", "--name-only", "--", "index"]);
-  if (!diff.stdout) {
-    log("ℹ️  No index changes to publish.");
-    return { pushed: false, skipped: true, reason: "no-changes" };
-  }
-
-  const msg = `chore(index): sync catalog (${meta.totalMovies} movies, ${meta.totalTvShows} shows, ${meta.totalTvEpisodes} eps)`;
-  const commit = runCmd("git", ["commit", "-m", msg]);
-  if (!commit.ok) {
-    const out = (commit.stdout + "\n" + commit.stderr).toLowerCase();
-    if (out.includes("nothing to commit")) return { pushed: false, skipped: true, reason: "no-changes" };
-    log(`⚠️  git commit failed: ${commit.stderr || commit.stdout}`);
-    return { pushed: false, skipped: false, reason: "commit-failed", error: commit.stderr || commit.stdout };
-  }
-
-  const push = runCmd("git", ["push", "origin", "HEAD:main"]);
-  if (!push.ok) {
-    log(`⚠️  git push failed: ${push.stderr || push.stdout}`);
-    log("   Tip: configure git credentials on this device (GitHub PAT/credential helper) then tap Sync again.");
-    return { pushed: false, skipped: false, reason: "push-failed", error: push.stderr || push.stdout };
-  }
-
-  const sha = runCmd("git", ["rev-parse", "--short", "HEAD"]).stdout;
-  return { pushed: true, commit: sha, message: msg };
-}
 
 const server = http.createServer((req, res) => {
   if (req.method === "GET" && req.url === "/") {

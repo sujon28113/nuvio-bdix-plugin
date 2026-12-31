@@ -11,8 +11,7 @@
  */
 
 const fs = require("fs");
-const path = require("path");
-const { readJsonFile, writeJsonAtomic } = require("./store");
+const { entryKey, mergeEntryLists, readJsonFile, writeJsonAtomic } = require("./store");
 const { itemKey } = require("./util");
 
 function stableStringify(value) {
@@ -28,6 +27,7 @@ class CatalogQueue {
     this.overrides = { version: 1, entries: {} };
     this._pendingSnapshot = "";
     this._overridesSnapshot = "";
+    this.remoteItems = new Map();
   }
 
   load() {
@@ -38,6 +38,10 @@ class CatalogQueue {
       this.pending = { version: 1, entries: {} };
     }
     this._pendingSnapshot = stableStringify(this.pending.entries);
+    const unresolved = readJsonFile(this.unresolvedFile, null);
+    for (const item of unresolved?.items || []) {
+      if (item.key && !this.pending.entries[item.key]) this.remoteItems.set(item.key, item);
+    }
 
     const overrides = readJsonFile(this.overridesFile, null);
     if (overrides && typeof overrides === "object") {
@@ -85,42 +89,80 @@ class CatalogQueue {
   }
 
   recordMovie(key, data) {
-    // data: { title, year, reason, candidates, sampleFiles, items }
+    const prior = this.pending.entries[key];
     this.pending.entries[key] = {
       type: "movie",
       title: data.title,
       year: data.year || null,
       reason: data.reason || "unmatched",
       candidates: data.candidates || [],
-      sampleFiles: data.sampleFiles || [],
-      items: data.items || []
+      sampleFiles: [...new Set([...(prior?.sampleFiles || []), ...(data.sampleFiles || [])])].sort().slice(0, 3),
+      items: mergeEntryLists(prior?.items, data.items)
     };
   }
 
   recordTv(key, data) {
-    // data: { title, year, reason, candidates, sampleFiles, episodes }
+    const prior = this.pending.entries[key];
+    const episodes = { ...prior?.episodes };
+    for (const [episode, entries] of Object.entries(data.episodes || {})) {
+      episodes[episode] = mergeEntryLists(episodes[episode], entries);
+    }
+    const unknownFiles = new Map([...(prior?.unknownFiles || []), ...(data.unknownFiles || [])]
+      .map((pair) => [entryKey(pair[0]), pair]));
     this.pending.entries[key] = {
       type: "tv",
       title: data.title,
       year: data.year || null,
       reason: data.reason || "unmatched",
       candidates: data.candidates || [],
-      sampleFiles: data.sampleFiles || [],
-      episodes: data.episodes || {}
+      sampleFiles: [...new Set([...(prior?.sampleFiles || []), ...(data.sampleFiles || [])])].sort().slice(0, 3),
+      episodes,
+      ...(unknownFiles.size && { unknownFiles: [...unknownFiles.values()] })
     };
   }
 
   removePending(key) {
     delete this.pending.entries[key];
+    this.remoteItems.delete(key);
+  }
+
+  removeMovieEntries(key, entries) {
+    const pending = this.pending.entries[key];
+    const keys = new Set(entries.map(entryKey));
+    if (pending?.items) pending.items = pending.items.filter((entry) => !keys.has(entryKey(entry)));
+    if (!pending?.items?.length) this.removePending(key);
+  }
+
+  removeTvEntries(key, episodes) {
+    const pending = this.pending.entries[key];
+    if (pending?.episodes) {
+      for (const [episode, entries] of Object.entries(episodes)) {
+        const keys = new Set(entries.map(entryKey));
+        const remaining = pending.episodes[episode]?.filter((entry) => !keys.has(entryKey(entry))) || [];
+        if (remaining.length) pending.episodes[episode] = remaining;
+        else delete pending.episodes[episode];
+      }
+    }
+    if (!Object.keys(pending?.episodes || {}).length) this.removePending(key);
+  }
+
+  removeUnknownEntries(key, files) {
+    if (!files.length) return;
+    const keys = new Set(files.map(([entry]) => entryKey(entry)));
+    const pending = this.pending.entries[key];
+    if (pending?.unknownFiles) {
+      pending.unknownFiles = pending.unknownFiles.filter(([entry]) => !keys.has(entryKey(entry)));
+    }
+    if (!pending?.unknownFiles?.length) this.removePending(key);
   }
 
   pendingCount() {
-    return Object.keys(this.pending.entries).length;
+    return this.buildUnresolvedDoc().count;
   }
 
   /** Public unresolved document derived from the local pending queue. */
   buildUnresolvedDoc() {
-    const items = Object.entries(this.pending.entries)
+    const localItems = Object.entries(this.pending.entries)
       .map(([key, e]) => ({
         key,
         type: e.type || "movie",
@@ -129,7 +171,8 @@ class CatalogQueue {
         reason: e.reason || "unmatched",
         candidates: Array.isArray(e.candidates) ? e.candidates : [],
         sampleFiles: Array.isArray(e.sampleFiles) ? e.sampleFiles.slice(0, 3) : []
-      }))
+      }));
+    const items = [...new Map([...this.remoteItems, ...localItems.map((item) => [item.key, item])]).values()]
       .sort((a, b) => a.key.localeCompare(b.key));
     return { version: 1, generatedAt: null, count: items.length, items };
   }
@@ -149,7 +192,7 @@ class CatalogQueue {
       if (!decision) continue;
 
       if (decision.kind === "reject") {
-        delete this.pending.entries[key];
+        this.removePending(key);
         rejected++;
         continue;
       }
@@ -162,26 +205,37 @@ class CatalogQueue {
           continue;
         }
         if (!movies.has(tmdbId)) movies.set(tmdbId, []);
-        const existing = movies.get(tmdbId);
-        for (const it of items) {
-          if (Array.isArray(it) && it.length >= 2 && !existing.some((e) => e[1] === it[1])) existing.push(it);
-        }
+        movies.set(tmdbId, mergeEntryLists(movies.get(tmdbId), items));
       } else {
-        const episodes = entry.episodes && typeof entry.episodes === "object" ? entry.episodes : {};
+        const episodes = { ...entry.episodes };
+        for (const [stream, name] of entry.unknownFiles || []) {
+          const episode = decision.entry.episodes && Object.hasOwn(decision.entry.episodes, name)
+            ? decision.entry.episodes[name] : null;
+          if (/^\d{1,2}-\d{1,3}$/.test(episode || "")) {
+            episodes[episode] = mergeEntryLists(episodes[episode], [stream]);
+          }
+        }
         if (!Object.keys(episodes).length) continue;
         if (!tv.has(tmdbId)) tv.set(tmdbId, new Map());
         const showMap = tv.get(tmdbId);
         for (const [epKey, items] of Object.entries(episodes)) {
           if (!Array.isArray(items) || !items.length) continue;
           if (!showMap.has(epKey)) showMap.set(epKey, []);
-          const existing = showMap.get(epKey);
-          for (const it of items) {
-            if (Array.isArray(it) && it.length >= 2 && !existing.some((e) => e[1] === it[1])) existing.push(it);
+          showMap.set(epKey, mergeEntryLists(showMap.get(epKey), items));
+        }
+        if (entry.unknownFiles?.length) {
+          const appliedPaths = new Set(Object.values(episodes).flat().map(entryKey));
+          entry.unknownFiles = entry.unknownFiles.filter(([stream]) => !appliedPaths.has(entryKey(stream)));
+          if (entry.unknownFiles.length) {
+            entry.episodes = {};
+            entry.sampleFiles = [...new Set(entry.unknownFiles.map(([, name]) => name))].sort().slice(0, 3);
+            applied++;
+            continue;
           }
         }
       }
 
-      delete this.pending.entries[key];
+      this.removePending(key);
       applied++;
     }
 
@@ -222,10 +276,6 @@ class CatalogQueue {
 
     doc.generatedAt = new Date().toISOString();
     writeJsonAtomic(this.unresolvedFile, doc, true);
-    // Also keep the in-memory result quiet: callers use pending directly.
-    if (fs.existsSync(this.unresolvedFile)) {
-      // Touch the local pending file so generatedAt stays in sync? Not needed.
-    }
     return true;
   }
 }

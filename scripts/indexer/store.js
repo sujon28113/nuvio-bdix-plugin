@@ -10,6 +10,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const { safeDecode } = require("./util");
 
 function readJsonFile(file, fallback = null) {
   try {
@@ -29,8 +30,12 @@ function writeJsonAtomic(file, value, pretty = false) {
   ensureDir(path.dirname(file));
   const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const text = pretty ? JSON.stringify(value, null, 2) : JSON.stringify(value);
-  fs.writeFileSync(tmp, text);
-  fs.renameSync(tmp, file);
+  try {
+    fs.writeFileSync(tmp, text);
+    fs.renameSync(tmp, file);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
 }
 
 function shardKeyOf(tmdbId) {
@@ -39,7 +44,7 @@ function shardKeyOf(tmdbId) {
 }
 
 function entryKey(entry) {
-  return `${entry[0]}|${entry[1]}`;
+  return `${entry[0]}|${safeDecode(entry[1])}`;
 }
 
 function mergeEntryLists(existing, incoming) {
@@ -115,12 +120,14 @@ function writeShards(outDir, catalog, log = () => {}) {
   for (const [key, updates] of movieShards.entries()) {
     const file = path.join(moviesDir, `${key}.json`);
     const existing = readJsonFile(file, {}) || {};
-    writeJsonAtomic(file, mergeMovieShard(existing, updates));
+    const merged = mergeMovieShard(existing, updates);
+    if (JSON.stringify(merged) !== JSON.stringify(existing)) writeJsonAtomic(file, merged);
   }
   for (const [key, updates] of tvShards.entries()) {
     const file = path.join(tvDir, `${key}.json`);
     const existing = readJsonFile(file, {}) || {};
-    writeJsonAtomic(file, mergeTvShard(existing, updates));
+    const merged = mergeTvShard(existing, updates);
+    if (JSON.stringify(merged) !== JSON.stringify(existing)) writeJsonAtomic(file, merged);
   }
   if (movieShards.size || tvShards.size) {
     log(`Wrote ${movieShards.size} movie shard(s) and ${tvShards.size} TV shard(s) to ${outDir}`);
@@ -195,14 +202,41 @@ function computeMeta(outDir, hosts) {
 
 function writeMeta(outDir, hosts) {
   const meta = computeMeta(outDir, hosts);
-  writeJsonAtomic(path.join(outDir, "meta.json"), meta, true);
+  const file = path.join(outDir, "meta.json");
+  const existing = readJsonFile(file, {}) || {};
+  const same = Object.keys(meta).filter((key) => key !== "generatedAt")
+    .every((key) => JSON.stringify(meta[key]) === JSON.stringify(existing[key]));
+  if (same) return existing;
+  writeJsonAtomic(file, meta, true);
   return meta;
+}
+
+function readIndexedPaths(outDir) {
+  const indexed = { movie: new Set(), tv: new Set() };
+  for (const [type, dir] of [["movie", "m"], ["tv", "t"]]) {
+    const shardDir = path.join(outDir, dir);
+    if (!fs.existsSync(shardDir)) continue;
+    for (const file of fs.readdirSync(shardDir).filter((name) => /^\d\d\.json$/.test(name))) {
+      const shard = JSON.parse(fs.readFileSync(path.join(shardDir, file), "utf8"));
+      for (const [id, value] of Object.entries(shard)) {
+        if (id === "directories") continue;
+        const lists = type === "movie" ? [value] : Object.values(value);
+        for (const entries of lists) {
+          for (const entry of entries) indexed[type].add(entryKey(entry));
+        }
+      }
+    }
+  }
+  return indexed;
 }
 
 module.exports = {
   readJsonFile,
   writeJsonAtomic,
   ensureDir,
+  entryKey,
+  mergeEntryLists,
+  readIndexedPaths,
   shardKeyOf,
   mergeMovieShard,
   mergeTvShard,

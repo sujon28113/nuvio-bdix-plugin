@@ -1,687 +1,420 @@
 /**
- * BDIX h5ai crawler module.
- *
- * Walks DhakaFlix servers (14, 12, 7, 9) over HTTP JSON/HTML endpoints,
- * respects per-host concurrency limits, emits progress events, and is fully
- * resumable via a processed-folders checkpoint.
+ * Reads h5ai listings and produces catalog updates without downloading video.
+ * Collection folders are discovered on every run. Incremental runs can skip
+ * previously completed leaf directories whose server timestamp is unchanged.
  */
 
+const { loadServerRoots, loadTmdbBaseUrl, SERVER_IDS, USER_AGENT } = require("./config");
 const {
-  sleep,
-  nameFromUrl,
-  isVideoFile,
-  formatBytes,
-  parseQuality,
-  extractTitleAndYear,
-  extractSeasonEpisode,
-  looksEpisodic,
-  extractSeasonFromFolder,
-  isSeasonFolderName,
-  isTvCategoryName,
-  isGenericFolderName,
-  isIgnoredFolderName,
-  safeDecode,
-  itemKey
+  sleep, nameFromUrl, isVideoFile, formatBytes, parseQuality, extractTitleAndYear,
+  extractSeasonEpisode, extractSeasonFromFolder, isTvCategoryName, isBucketName,
+  isIgnoredFolderName, isGenericFolderName, safeDecode, itemKey, normalizeKeyTitle, sourceLanguage
 } = require("./util");
 const { TmdbMatcher } = require("./tmdb");
+const { entryKey } = require("./store");
 
-/** Concurrency worker helper. */
+const DAY_MS = 24 * 60 * 60 * 1000;
+const LEAF_REFRESH_MS = 7 * DAY_MS;
+
 async function mapConcurrent(items, concurrency, fn) {
+  let next = 0;
   const results = new Array(items.length);
-  let currentIndex = 0;
   async function worker() {
-    while (currentIndex < items.length) {
-      const idx = currentIndex++;
-      results[idx] = await fn(items[idx], idx);
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await fn(items[index]);
     }
   }
-  const workers = Array.from(
-    { length: Math.min(concurrency, items.length) },
-    () => worker()
-  );
-  await Promise.all(workers);
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker));
   return results;
 }
 
 class Crawler {
   constructor(options = {}) {
     this.hosts = options.hosts || [];
-    this.serverRoots = options.serverRoots || [];
-    this.outDir = options.outDir;
-    this.tmdbKey = options.apiKey || "";
-    this.cacheData = options.cacheData || { processedFolders: {}, fileSizes: {}, tmdbMatches: {} };
+    this.serverRoots = options.serverRoots || loadServerRoots(this.hosts.length);
+    this.cache = options.cacheData || {};
+    this.cache.folders ||= {};
+    this.cache.tmdbMatches ||= {};
+    this.queue = options.queue;
     this.logger = options.logger || console;
-    this.fetchImpl = options.fetchImpl || ((...args) => fetch(...args));
-    this.tmdbMatcher =
-      options.tmdbMatcher ||
-      new TmdbMatcher({
-        apiKey: this.tmdbKey,
-        cache: this.cacheData.tmdbMatches,
-        fetchImpl: this.fetchImpl,
-        logger: this.logger
-      });
-    this.queue = options.queue; // CatalogQueue instance
+    this.fetchImpl = options.fetchImpl || globalThis.fetch;
+    this.tmdb = options.tmdbMatcher || new TmdbMatcher({
+      apiKey: options.apiKey,
+      baseUrl: loadTmdbBaseUrl(),
+      cache: this.cache.tmdbMatches,
+      fetchImpl: this.fetchImpl,
+      logger: this.logger
+    });
+    this.mode = options.mode || "incremental";
     this.isSample = !!options.isSample;
     this.moviesOnly = !!options.moviesOnly;
     this.tvOnly = !!options.tvOnly;
-    this.concurrency = options.concurrency || 6;
-    this.timeoutMs = options.timeoutMs || 4500;
-    this.fetchImpl = options.fetchImpl || ((...args) => fetch(...args));
+    this.concurrency = options.concurrency || 10;
+    this.timeoutMs = options.timeoutMs || 7000;
     this.onProgress = options.onProgress || (() => {});
-    this.isCancelled = options.isCancelled || (() => false);
-    this.totalSteps = 17; // 6 (server 14) + 4 (server 12) + 3 (server 7) + 4 (server 9)
+    this.isCancelled = () => options.isCancelled?.() || !!this.tmdb.authError;
+    this.indexed = options.indexed || { movie: new Set(), tv: new Set() };
+    this.audit = this.mode === "full" && !this.isSample ? {
+      movie: new Set(this.indexed.movie), tv: new Set(this.indexed.tv)
+    } : null;
+    this.failedHosts = new Set();
+    this.movies = new Map();
+    this.tv = new Map();
+    this.matchedMovies = new Set();
+    this.matchedShows = new Set();
+    this.loggedErrors = new Set();
     this.doneSteps = 0;
-
-    // Accumulated results:
-    // movies: Map<tmdbId, Array<[hostIndex, relativePath, quality, size]>>
-    // tv: Map<tmdbId, Map<seasonEpisodeKey, Array<[hostIndex, relativePath, quality, size]>>>
-    this.catalogMovies = new Map();
-    this.catalogTv = new Map();
-
+    this.totalSteps = 0;
     this.stats = {
-      scannedFolders: 0,
-      processedFiles: 0,
-      matchedMovies: 0,
-      matchedTvShows: 0,
-      matchedTvEpisodes: 0,
-      unresolvedItems: 0,
-      overriddenItems: 0
+      scannedFolders: 0, skippedFolders: 0, processedFiles: 0, knownFiles: 0,
+      matchedMovies: 0, matchedTvShows: 0, matchedTvEpisodes: 0,
+      unresolvedItems: 0, overriddenItems: 0, directoryErrors: 0, metadataErrors: 0
     };
-  }
-
-  async fetchH5aiDirectory(host, folderHref) {
-    if (this.isCancelled()) return { folders: [], files: [] };
-    const cleanHref = folderHref.endsWith("/") ? folderHref : `${folderHref}/`;
-    // h5ai expects the POST on the server's mounted folder (e.g.
-    // http://172.16.50.14/DHAKA-FLIX-14/), not on the bare origin.
-    const firstSegment = cleanHref.split("/").filter(Boolean)[0];
-    const mountPath = firstSegment ? `/${firstSegment}/` : "/";
-    const postUrl = `${host.replace(/\/+$/, "")}${mountPath}`;
-
-    const controller = typeof AbortController === "function" ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), this.timeoutMs) : null;
-
-    try {
-      const res = await this.fetchImpl(postUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Referer": postUrl,
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
-        },
-        body: JSON.stringify({
-          action: "get",
-          items: { href: cleanHref, what: 1 }
-        }),
-        signal: controller ? controller.signal : undefined
-      });
-      if (timer) clearTimeout(timer);
-
-      if (!res || !res.ok) {
-        this.logFetchError(postUrl, `HTTP ${res ? res.status : "no-response"}`);
-        return { folders: [], files: [] };
-      }
-      let data;
-      try {
-        data = await res.json();
-      } catch (parseErr) {
-        this.logFetchError(postUrl, "invalid JSON response");
-        return { folders: [], files: [] };
-      }
-      if (!data || !Array.isArray(data.items)) {
-        this.logFetchError(postUrl, "unexpected response shape");
-        return { folders: [], files: [] };
-      }
-
-      const normalizedTarget = safeDecode(cleanHref).replace(/\/+$/, "");
-      const folders = [];
-      const files = [];
-
-      for (const item of data.items) {
-        if (!item || !item.href) continue;
-        const decodedHref = safeDecode(item.href).replace(/\/+$/, "");
-        if (decodedHref === normalizedTarget) continue;
-        if (!decodedHref.startsWith(normalizedTarget + "/")) continue;
-
-        const relative = decodedHref.substring(normalizedTarget.length + 1);
-        if (relative.includes("/")) continue;
-
-        const name = nameFromUrl(item.href);
-        if (isIgnoredFolderName(name)) continue;
-
-        const isFolder = item.size == null || item.href.endsWith("/");
-        if (isFolder) {
-          folders.push({ name, href: item.href });
-        } else if (isVideoFile(item.href)) {
-          files.push({ name, href: item.href, size: item.size });
-        }
-      }
-      return { folders, files };
-    } catch (err) {
-      if (timer) clearTimeout(timer);
-      return { folders: [], files: [] };
-    }
-  }
-
-  async getOrFetchFileSize(hostIndex, fileHref) {
-    if (!fileHref) return null;
-    if (this.cacheData.fileSizes[fileHref] !== undefined) {
-      return this.cacheData.fileSizes[fileHref];
-    }
-    const host = this.hosts[hostIndex];
-    if (!host) return null;
-
-    const controller = typeof AbortController === "function" ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), 3000) : null;
-    try {
-      const url = `${host.replace(/\/+$/, "")}${fileHref.startsWith("/") ? "" : "/"}${fileHref}`;
-      const res = await this.fetchImpl(url, {
-        method: "HEAD",
-        headers: { "User-Agent": "Mozilla/5.0" },
-        signal: controller ? controller.signal : undefined
-      });
-      if (timer) clearTimeout(timer);
-      const cl = res.headers && res.headers.get ? res.headers.get("Content-Length") : null;
-      if (cl) {
-        const bytes = parseInt(cl, 10);
-        if (!isNaN(bytes) && bytes > 0) {
-          this.cacheData.fileSizes[fileHref] = bytes;
-          return bytes;
-        }
-      }
-    } catch (e) {
-      if (timer) clearTimeout(timer);
-    }
-    this.cacheData.fileSizes[fileHref] = null;
-    return null;
-  }
-
-  isFolderProcessed(hostIndex, folderHref) {
-    const key = `${hostIndex}:${folderHref}`;
-    return !!this.cacheData.processedFolders[key];
-  }
-
-  markFolderProcessed(hostIndex, folderHref) {
-    const key = `${hostIndex}:${folderHref}`;
-    this.cacheData.processedFolders[key] = Date.now();
   }
 
   report(phase, details = {}) {
     this.onProgress({
-      phase,
-      stats: { ...this.stats },
-      progress: Math.min(100, Math.round((this.doneSteps / this.totalSteps) * 100)),
-      stepsDone: this.doneSteps,
-      stepsTotal: this.totalSteps,
-      ...details
+      phase, stats: { ...this.stats },
+      progress: this.totalSteps ? Math.floor(this.doneSteps / this.totalSteps * 100) : 0,
+      stepsDone: this.doneSteps, stepsTotal: this.totalSteps, ...details
     });
   }
 
-  tickStep() {
-    this.doneSteps = Math.min(this.totalSteps, this.doneSteps + 1);
-  }
-
-  /** Logs a fetch problem at most once per URL so the dashboard shows real errors. */
-  logFetchError(url, reason) {
-    if (!this._fetchErrors) this._fetchErrors = new Set();
-    const key = `${url}|${reason}`;
-    if (this._fetchErrors.has(key)) return;
-    this._fetchErrors.add(key);
-    console.warn(`[crawler] ${url} -> ${reason}`);
-    this.report("crawling_error", { url, reason });
-  }
-
-  /**
-   * Quick reachability probe for every host. Returns the hosts that answered.
-   * Uses HEAD on the server's mount path with a short timeout.
-   */
-  async probeHosts(roots) {
-    const mounts = roots || [
-      "/DHAKA-FLIX-14/",
-      "/DHAKA-FLIX-12/",
-      "/DHAKA-FLIX-7/",
-      "/DHAKA-FLIX-9/"
-    ];
-    const results = [];
-    for (let i = 0; i < this.hosts.length; i++) {
-      if (this.isCancelled()) break;
-      const host = this.hosts[i];
-      const mount = mounts[i] || mounts[i % mounts.length] || "/";
-      const url = `${host.replace(/\/+$/, "")}${mount}`;
-      const controller = typeof AbortController === "function" ? new AbortController() : null;
-      const timer = controller ? setTimeout(() => controller.abort(), 1500) : null;
-      let ok = false;
-      let detail = "";
+  async fetchDirectory(hostIndex, href, probe = false) {
+    const host = this.hosts[hostIndex];
+    const mount = this.serverRoots[hostIndex];
+    let detail;
+    for (let attempt = 0; attempt < (probe ? 1 : 2); attempt++) {
+      if (this.isCancelled()) return { ok: false, detail: "cancelled", folders: [], files: [] };
       try {
-        const res = await this.fetchImpl(url, {
-          method: "HEAD",
-          headers: { "User-Agent": "Mozilla/5.0" },
-          signal: controller ? controller.signal : undefined
+        const res = await this.fetchImpl(host + mount, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Referer: host + mount, "User-Agent": USER_AGENT },
+          body: JSON.stringify({ action: "get", items: { href, what: 1 } }),
+          signal: AbortSignal.timeout(this.timeoutMs)
         });
-        if (timer) clearTimeout(timer);
-        ok = !!(res && res.ok);
-        detail = res ? `HTTP ${res.status}` : "no response";
-      } catch (err) {
-        if (timer) clearTimeout(timer);
-        detail = err && err.name === "AbortError" ? "timeout" : err.message || "error";
-      }
-      results.push({ host, mount, ok, detail });
-    }
-    return results;
-  }
-
-  // ---------------------------------------------------------------------------
-  // MOVIE INDEXING
-  // ---------------------------------------------------------------------------
-  async processMovieFile(hostIndex, rawFolderName, fileHref, rawSize) {
-    if (this.isCancelled()) return;
-    this.stats.processedFiles++;
-
-    const { title, year } = extractTitleAndYear(rawFolderName || nameFromUrl(fileHref));
-    if (!title || title.length < 2) return;
-
-    const key = itemKey("movie", title, year);
-    const override = this.queue ? this.queue.getOverrideDecision("movie", title, year) : null;
-
-    let tmdbId = null;
-    let tmdbTitle = title;
-    let tmdbYear = year;
-
-    if (override) {
-      if (override.kind === "reject") return;
-      tmdbId = String(override.id);
-      tmdbTitle = override.title;
-      tmdbYear = override.year;
-      this.stats.overriddenItems++;
-    } else {
-      const outcome = await this.tmdbMatcher.matchDetailed(title, year, "movie");
-      if (outcome.match) {
-        tmdbId = String(outcome.match.id);
-        tmdbTitle = outcome.match.title;
-        tmdbYear = outcome.match.year;
-      } else if (!outcome.transient && this.queue) {
-        let sizeBytes = rawSize;
-        if (sizeBytes == null) sizeBytes = await this.getOrFetchFileSize(hostIndex, fileHref);
-        const humanSize = formatBytes(sizeBytes);
-        this.queue.recordMovie(key, {
-          title,
-          year,
-          reason: outcome.reason,
-          candidates: outcome.candidates || [],
-          sampleFiles: [nameFromUrl(fileHref)],
-          items: [[hostIndex, fileHref, parseQuality(fileHref), humanSize]]
-        });
-        this.stats.unresolvedItems++;
-        return;
-      } else {
-        return;
-      }
-    }
-
-    if (!tmdbId) return;
-
-    let sizeBytes = rawSize;
-    if (sizeBytes == null) sizeBytes = await this.getOrFetchFileSize(hostIndex, fileHref);
-    const humanSize = formatBytes(sizeBytes);
-    const quality = parseQuality(rawFolderName || nameFromUrl(fileHref));
-
-    if (!this.catalogMovies.has(tmdbId)) {
-      this.catalogMovies.set(tmdbId, []);
-      this.stats.matchedMovies++;
-    }
-
-    const existing = this.catalogMovies.get(tmdbId);
-    if (!existing.some((e) => e[1] === fileHref)) {
-      existing.push([hostIndex, fileHref, quality, humanSize]);
-    }
-  }
-
-  // ---------------------------------------------------------------------------
-  // TV INDEXING
-  // ---------------------------------------------------------------------------
-  async processTvShowFolder(hostIndex, showFolder) {
-    if (this.isCancelled()) return;
-    const sHost = this.hosts[hostIndex];
-    if (!sHost) return;
-
-    const { title, year } = extractTitleAndYear(showFolder.name);
-    if (!title || title.length < 2) return;
-
-    const key = itemKey("tv", title, year);
-    const override = this.queue ? this.queue.getOverrideDecision("tv", title, year) : null;
-
-    let tmdbId = null;
-    let tmdbTitle = title;
-    let tmdbYear = year;
-
-    if (override) {
-      if (override.kind === "reject") return;
-      tmdbId = String(override.id);
-      tmdbTitle = override.title;
-      tmdbYear = override.year;
-      this.stats.overriddenItems++;
-    } else {
-      const outcome = await this.tmdbMatcher.matchDetailed(title, year, "tv");
-      if (outcome.match) {
-        tmdbId = String(outcome.match.id);
-        tmdbTitle = outcome.match.title;
-        tmdbYear = outcome.match.year;
-      } else if (!outcome.transient && this.queue) {
-        // Collect files to present sample context to AI
-        const showListing = await this.fetchH5aiDirectory(sHost, showFolder.href);
-        const sampleFiles = showListing.files.map((f) => f.name).slice(0, 3);
-        if (showListing.folders.length && sampleFiles.length < 3) {
-          const s1 = await this.fetchH5aiDirectory(sHost, showListing.folders[0].href);
-          for (const f of s1.files) {
-            if (sampleFiles.length < 3) sampleFiles.push(f.name);
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const { items } = await res.json();
+        if (!Array.isArray(items)) throw new Error("invalid h5ai directory response");
+        const parent = safeDecode(href).replace(/\/+$/, "") + "/";
+        const folders = [];
+        const files = [];
+        for (const item of items) {
+          if (typeof item?.href !== "string") continue;
+          const decoded = safeDecode(item.href).replace(/\/+$/, "");
+          const child = decoded.startsWith(parent) ? decoded.slice(parent.length) : "";
+          if (!child || child === "." || child === ".." || child.includes("/")) continue;
+          const name = nameFromUrl(item.href);
+          if (isIgnoredFolderName(name)) continue;
+          const time = Number(item.time) || 0;
+          if (item.size == null || item.href.endsWith("/")) {
+            folders.push({ name, href: item.href.replace(/\/?$/, "/"), time });
+          } else if (isVideoFile(item.href)) {
+            files.push({ name, href: item.href, size: item.size });
           }
         }
-        this.queue.recordTv(key, {
-          title,
-          year,
-          reason: outcome.reason,
-          candidates: outcome.candidates || [],
-          sampleFiles,
-          episodes: {}
-        });
-        this.stats.unresolvedItems++;
-        return;
-      } else {
-        return;
-      }
-    }
-
-    if (!tmdbId) return;
-
-    if (!this.catalogTv.has(tmdbId)) {
-      this.catalogTv.set(tmdbId, new Map());
-      this.stats.matchedTvShows++;
-    }
-    const showMap = this.catalogTv.get(tmdbId);
-
-    const showListing = await this.fetchH5aiDirectory(sHost, showFolder.href);
-    this.stats.scannedFolders++;
-
-    async function processFiles(files, defaultSeason) {
-      for (let i = 0; i < files.length; i++) {
-        const file = files[i];
-        const se = extractSeasonEpisode(file.name);
-        const s = (se && se.season) || defaultSeason || 1;
-        const e = (se && se.episode) || i + 1;
-        const epKey = `${s}-${e}`;
-
-        let sizeBytes = file.size;
-        if (sizeBytes == null) sizeBytes = await this.getOrFetchFileSize(hostIndex, file.href);
-        const humanSize = formatBytes(sizeBytes);
-
-        if (!showMap.has(epKey)) showMap.set(epKey, []);
-        const existing = showMap.get(epKey);
-        if (!existing.some((item) => item[1] === file.href)) {
-          existing.push([hostIndex, file.href, parseQuality(file.name), humanSize]);
-          this.stats.matchedTvEpisodes++;
-        }
-      }
-    }
-
-    if (showListing.folders.length > 0) {
-      for (const sFolder of showListing.folders) {
-        if (this.isCancelled()) return;
-        const seasonNum = extractSeasonFromFolder(sFolder.name) || 1;
-        const seasonListing = await this.fetchH5aiDirectory(sHost, sFolder.href);
         this.stats.scannedFolders++;
-        await processFiles.call(this, seasonListing.files, seasonNum);
+        return { ok: true, detail: "HTTP " + res.status, folders, files };
+      } catch (err) {
+        detail = err.cause?.code || err.message;
+        if (!probe && attempt === 0) await sleep(150);
       }
     }
-
-    if (showListing.files.length > 0) {
-      await processFiles.call(this, showListing.files, 1);
+    if (!probe) {
+      this.stats.directoryErrors++;
+      this.failedHosts.add(hostIndex);
+      const key = host + "|" + detail;
+      if (!this.loggedErrors.has(key)) {
+        this.loggedErrors.add(key);
+        this.report("crawling_error", { url: host + href, reason: detail });
+      }
     }
-
-    this.markFolderProcessed(hostIndex, showFolder.href);
+    return { ok: false, detail, folders: [], files: [] };
   }
 
-  // ---------------------------------------------------------------------------
-  // SERVER CRAWL SPECIFICATIONS
-  // ---------------------------------------------------------------------------
-  async crawlServer14() {
-    const hostIndex = 0;
-    const host = this.hosts[hostIndex];
-    if (!host) return;
-    if (this.unreachableHosts && this.unreachableHosts.has(host)) {
-      this.report("skipping_host", { server: "14", host });
+  folderKey(hostIndex, href) {
+    return this.hosts[hostIndex] + "|" + safeDecode(href);
+  }
+
+  shouldSkip(hostIndex, folder) {
+    if (this.mode === "full" || this.isSample || !folder.time) return false;
+    const cached = this.cache.folders[this.folderKey(hostIndex, folder.href)];
+    if (cached?.leaf && cached.time === folder.time && Date.now() - cached.checked < cached.maxAge) {
+      this.stats.skippedFolders++;
+      return true;
+    }
+    return false;
+  }
+
+  markLeaf(hostIndex, folder, listing, maxAge) {
+    const key = this.folderKey(hostIndex, folder.href);
+    if (!listing.ok || listing.folders.length || this.isCancelled() || this.isSample || !maxAge) {
+      delete this.cache.folders[key];
       return;
     }
+    this.cache.folders[key] = { leaf: true, time: folder.time, checked: Date.now(), maxAge };
+  }
 
-    const categories = [
-      "/DHAKA-FLIX-14/English Movies (1080p)/",
-      "/DHAKA-FLIX-14/Hindi Movies/",
-      "/DHAKA-FLIX-14/SOUTH INDIAN MOVIES/",
-      "/DHAKA-FLIX-14/Animation Movies (1080p)/",
-      "/DHAKA-FLIX-14/IMDb Top-250 Movies/"
-    ];
-    if (!this.moviesOnly) {
-      categories.push("/DHAKA-FLIX-14/KOREAN TV & WEB Series/");
+  select(items, limit = 3) {
+    if (!this.isSample) return items;
+    return [...items].sort((a, b) => (b.time || 0) - (a.time || 0)).slice(0, limit);
+  }
+
+  async resolve(type, primary, alternatives, href) {
+    const override = this.queue?.getOverrideDecision(type, primary.title, primary.year);
+    if (override?.kind === "reject") return { rejected: true };
+    if (override?.kind === "accept") {
+      this.stats.overriddenItems++;
+      return { match: override };
     }
+    const outcome = await this.tmdb.resolve(primary, alternatives, type, sourceLanguage(href));
+    if (outcome.transient) this.stats.metadataErrors++;
+    return outcome;
+  }
 
-    for (const catHref of categories) {
-      if (this.isCancelled()) return;
-      this.report("crawling", { server: "14", category: catHref });
-      const catListing = await this.fetchH5aiDirectory(host, catHref);
-      this.stats.scannedFolders++;
+  async processMovie(hostIndex, file, folderName) {
+    this.stats.processedFiles++;
+    const entry = [hostIndex, file.href, parseQuality(file.name), formatBytes(file.size)];
+    const key = entryKey(entry);
+    if (this.indexed.movie.has(key)) {
+      this.stats.knownFiles++;
+      this.audit?.movie.delete(key);
+      return LEAF_REFRESH_MS;
+    }
+    const fromFile = extractTitleAndYear(file.name);
+    const fromFolder = extractTitleAndYear(folderName);
+    const primary = folderName && !isGenericFolderName(folderName) && fromFolder.title ? fromFolder : fromFile;
+    const outcome = await this.resolve("movie", primary, [fromFile, fromFolder], file.href);
+    const pendingKey = itemKey("movie", primary.title, primary.year);
+    if (outcome.rejected) return LEAF_REFRESH_MS;
+    if (outcome.match) {
+      const id = String(outcome.match.id);
+      if (entry[2] === "HD") entry[2] = parseQuality(folderName);
+      if (!this.movies.has(id)) this.movies.set(id, []);
+      this.movies.get(id).push(entry);
+      this.indexed.movie.add(key);
+      this.queue?.removeMovieEntries(pendingKey, [entry]);
+      this.matchedMovies.add(id);
+      this.stats.matchedMovies = this.matchedMovies.size;
+      return LEAF_REFRESH_MS;
+    }
+    if (outcome.transient) return 0;
+    this.queue?.recordMovie(pendingKey, { ...primary, ...outcome, sampleFiles: [file.name], items: [entry] });
+    this.stats.unresolvedItems++;
+    return DAY_MS;
+  }
 
-      // --- TV branch: Korean category folders are show folders themselves ---
-      if (catHref.includes("KOREAN") && !this.moviesOnly) {
-        let showFolders = catListing.folders;
-        if (this.isSample) showFolders = showFolders.slice(0, 5);
-        for (const showFolder of showFolders) {
-          if (this.isCancelled()) return;
-          if (this.isFolderProcessed(hostIndex, showFolder.href)) continue;
-          await this.processTvShowFolder(hostIndex, showFolder);
+  async walkMovies(hostIndex, category, listing) {
+    let level = [{ ...category, listing, titleFolder: "" }];
+    while (level.length && !this.isCancelled()) {
+      const children = await mapConcurrent(level, this.concurrency, async (folder) => {
+        if (this.isCancelled() || (!folder.listing && this.shouldSkip(hostIndex, folder))) return [];
+        const contents = folder.listing || await this.fetchDirectory(hostIndex, folder.href);
+        if (!contents.ok) return [];
+        const titleFolder = folder.titleFolder || (!contents.folders.length && folder.href !== category.href ? folder.name : "");
+        let maxAge = LEAF_REFRESH_MS;
+        for (const file of this.select(contents.files, 5)) {
+          if (this.isCancelled()) return [];
+          maxAge = Math.min(maxAge, await this.processMovie(hostIndex, file, titleFolder));
         }
-        this.tickStep();
-        if (this.isSample) break;
+        this.markLeaf(hostIndex, folder, contents, maxAge);
+        return this.select(contents.folders).map((child) => ({
+          ...child,
+          titleFolder: titleFolder || (extractTitleAndYear(folder.name).year && !isBucketName(folder.name) ? folder.name : "")
+        }));
+      });
+      level = children.flat();
+    }
+  }
+
+  async collectEpisodes(hostIndex, folder, season, files, watch, listing) {
+    if (this.isCancelled() || this.shouldSkip(hostIndex, folder)) return;
+    const contents = listing || await this.fetchDirectory(hostIndex, folder.href);
+    if (!contents.ok) {
+      watch.failed = true;
+      return;
+    }
+    const selected = this.select(contents.files, 6);
+    for (const file of selected) files.push({ ...file, season });
+    if (!contents.folders.length) watch.leaves.push({ folder, contents });
+    for (const child of this.select(contents.folders, 2)) {
+      await this.collectEpisodes(hostIndex, child, extractSeasonFromFolder(child.name) ?? season, files, watch);
+    }
+  }
+
+  async resolveEpisodeNames(match, showTitle, files, episodes) {
+    const prefixes = [showTitle, match.title].map(normalizeKeyTitle).filter(Boolean);
+    const remaining = [];
+    for (const [entry, name, season] of files) {
+      const title = normalizeKeyTitle(extractTitleAndYear(name).title);
+      if (!title || prefixes.includes(title)) {
+        remaining.push([entry, name, season]);
         continue;
       }
+      const prefix = prefixes.find((candidate) => title.startsWith(candidate + " "));
+      const suffix = prefix ? title.slice(prefix.length + 1) : title;
+      const seasonEpisodes = await this.tmdb.seasonEpisodes(match.id, season);
+      const matches = seasonEpisodes.filter((episode) => normalizeKeyTitle(episode.name) === suffix);
+      if (matches.length === 1 && Number.isInteger(matches[0].episode_number)) {
+        (episodes[season + "-" + matches[0].episode_number] ||= []).push(entry);
+      } else {
+        remaining.push([entry, name, season]);
+      }
+    }
+    return remaining;
+  }
 
-      // --- Movie branch ---
-      let movieFoldersToProcess = [];
-
-      if (catListing.folders.length > 0) {
-        const foldersToInspect = this.isSample
-          ? catListing.folders.filter((f) => f.name.includes("2024") || f.name.includes("2023")).slice(0, 1)
-          : catListing.folders;
-
-        for (const subFolder of foldersToInspect) {
-          if (this.isCancelled()) return;
-          const subListing = await this.fetchH5aiDirectory(host, subFolder.href);
-          this.stats.scannedFolders++;
-
-          if (subListing.folders.length > 0) movieFoldersToProcess.push(...subListing.folders);
-          if (subListing.files.length > 0 && !this.tvOnly) {
-            for (const f of subListing.files) {
-              await this.processMovieFile(hostIndex, f.name, f.href, f.size);
+  async processShow(hostIndex, folder, listing) {
+    const files = [];
+    const watch = { leaves: [], failed: false };
+    await this.collectEpisodes(hostIndex, folder, extractSeasonFromFolder(folder.name) ?? 1, files, watch, listing);
+    if (this.isCancelled()) return;
+    const episodes = {};
+    let unknownFiles = [];
+    const primary = extractTitleAndYear(folder.name);
+    for (const file of files) {
+      this.stats.processedFiles++;
+      const entry = [hostIndex, file.href, parseQuality(file.name), formatBytes(file.size)];
+      if (entry[2] === "HD") entry[2] = parseQuality(folder.name);
+      if (this.indexed.tv.has(entryKey(entry))) {
+        this.stats.knownFiles++;
+        this.audit?.tv.delete(entryKey(entry));
+        continue;
+      }
+      const number = extractSeasonEpisode(file.name);
+      if (!number) {
+        unknownFiles.push([entry, file.name, file.season]);
+        continue;
+      }
+      const episode = (number.season ?? file.season) + "-" + number.episode;
+      (episodes[episode] ||= []).push(entry);
+    }
+    let maxAge = LEAF_REFRESH_MS;
+    if (Object.keys(episodes).length || unknownFiles.length) {
+      const alternatives = files.slice(0, 5).map((file) => extractTitleAndYear(file.name));
+      const outcome = await this.resolve("tv", primary, alternatives, files[0].href);
+      const pendingKey = itemKey("tv", primary.title, primary.year);
+      const episodePendingKey = pendingKey + ":episodes";
+      if (outcome.rejected) {
+        this.queue?.removePending(pendingKey);
+        this.queue?.removePending(episodePendingKey);
+      } else if (outcome.match) {
+        const allUnknown = unknownFiles;
+        if (unknownFiles.length) unknownFiles = await this.resolveEpisodeNames(outcome.match, primary.title, unknownFiles, episodes);
+        const remainingKeys = new Set(unknownFiles.map(([entry]) => entryKey(entry)));
+        this.queue?.removeUnknownEntries(episodePendingKey, allUnknown.filter(([entry]) => !remainingKeys.has(entryKey(entry))));
+        const id = String(outcome.match.id);
+        if (Object.keys(episodes).length) {
+          if (!this.tv.has(id)) this.tv.set(id, new Map());
+          this.matchedShows.add(id);
+          this.stats.matchedTvShows = this.matchedShows.size;
+          const show = this.tv.get(id);
+          for (const [episode, entries] of Object.entries(episodes)) {
+            if (!show.has(episode)) show.set(episode, []);
+            for (const entry of entries) {
+              const key = entryKey(entry);
+              if (this.indexed.tv.has(key)) continue;
+              this.indexed.tv.add(key);
+              show.get(episode).push(entry);
+              this.stats.matchedTvEpisodes++;
             }
           }
+          this.queue?.removeTvEntries(pendingKey, episodes);
         }
+      } else if (!outcome.transient && Object.keys(episodes).length) {
+        this.queue?.recordTv(pendingKey, { ...primary, ...outcome, sampleFiles: files.map((f) => f.name), episodes });
+        this.stats.unresolvedItems++;
+        maxAge = DAY_MS;
+      } else if (outcome.transient) {
+        maxAge = 0;
       }
-
-      if (catListing.files.length > 0 && !this.tvOnly) {
-        for (const f of catListing.files) {
-          await this.processMovieFile(hostIndex, f.name, f.href, f.size);
-        }
+      if (unknownFiles.length && !outcome.rejected && !outcome.transient) {
+        this.queue?.recordTv(episodePendingKey, {
+          ...primary, reason: "unknown_episode", candidates: outcome.candidates,
+          sampleFiles: unknownFiles.map(([, name]) => name), unknownFiles
+        });
+        this.stats.unresolvedItems += unknownFiles.length;
+        maxAge = DAY_MS;
       }
-
-      if (this.isSample) {
-        movieFoldersToProcess = movieFoldersToProcess.slice(0, 30);
-      }
-
-      await mapConcurrent(movieFoldersToProcess, this.concurrency, async (folder) => {
-        if (this.isCancelled()) return;
-        if (this.isFolderProcessed(hostIndex, folder.href)) return;
-        const dirListing = await this.fetchH5aiDirectory(host, folder.href);
-        this.stats.scannedFolders++;
-        for (const file of dirListing.files) {
-          await this.processMovieFile(hostIndex, file.name, file.href, file.size);
-        }
-        this.markFolderProcessed(hostIndex, folder.href);
-      });
-
-      this.tickStep();
-      if (this.isSample) break;
+    }
+    for (const { folder: leaf, contents } of watch.leaves) {
+      this.markLeaf(hostIndex, leaf, contents, watch.failed ? 0 : maxAge);
     }
   }
 
-  async crawlServer12() {
-    if (this.moviesOnly) return;
-    const hostIndex = 1;
-    const host = this.hosts[hostIndex];
-    if (!host) return;
-    if (this.unreachableHosts && this.unreachableHosts.has(host)) {
-      this.report("skipping_host", { server: "12", host });
-      return;
+  async walkTv(hostIndex, category, listing) {
+    const partition = /^tv series\s*[★♥♦]/i;
+    const groups = [listing];
+    for (const folder of listing.folders.filter((child) => partition.test(child.name))) {
+      const group = await this.fetchDirectory(hostIndex, folder.href);
+      if (group.ok) groups.push(group);
     }
-
-    const partitions = [
-      "/DHAKA-FLIX-12/TV-WEB-Series/TV Series ♥  A  —  L/",
-      "/DHAKA-FLIX-12/TV-WEB-Series/TV Series ♦  M  —  R/",
-      "/DHAKA-FLIX-12/TV-WEB-Series/TV Series ♦  S  —  Z/",
-      "/DHAKA-FLIX-12/TV-WEB-Series/TV Series ★  0  —  9/"
-    ];
-
-    for (const partHref of partitions) {
-      if (this.isCancelled()) return;
-      this.report("crawling", { server: "12", category: partHref });
-      const partListing = await this.fetchH5aiDirectory(host, partHref);
-      this.stats.scannedFolders++;
-
-      let showFolders = partListing.folders;
-      if (this.isSample) showFolders = showFolders.slice(0, 8);
-
-      for (const showFolder of showFolders) {
-        if (this.isCancelled()) return;
-        if (this.isFolderProcessed(hostIndex, showFolder.href)) continue;
-        await this.processTvShowFolder(hostIndex, showFolder);
-      }
-
-      this.tickStep();
-      if (this.isSample) break;
-    }
-  }
-
-  async crawlServer7() {
-    if (this.tvOnly) return;
-    const hostIndex = 2;
-    const host = this.hosts[hostIndex];
-    if (!host) return;
-    if (this.unreachableHosts && this.unreachableHosts.has(host)) {
-      this.report("skipping_host", { server: "7", host });
-      return;
-    }
-
-    const categories = [
-      "/DHAKA-FLIX-7/English Movies/",
-      "/DHAKA-FLIX-7/Foreign Language Movies/",
-      "/DHAKA-FLIX-7/Kolkata Bangla Movies/"
-    ];
-
-    for (const catHref of categories) {
-      if (this.isCancelled()) return;
-      this.report("crawling", { server: "7", category: catHref });
-      const catListing = await this.fetchH5aiDirectory(host, catHref);
-      this.stats.scannedFolders++;
-
-      let folders = catListing.folders;
-      if (this.isSample) folders = folders.slice(0, 10);
-
-      // Direct video files in the category folder itself
-      if (!this.tvOnly) {
-        for (const f of catListing.files) {
-          await this.processMovieFile(hostIndex, f.name, f.href, f.size);
+    for (const group of groups) {
+      if (group.files.length) {
+        // A TV collection can contain flat episodes from different shows.
+        const flatShows = new Map();
+        for (const file of this.select(group.files, 8)) {
+          const { title } = extractTitleAndYear(file.name);
+          if (!flatShows.has(title)) flatShows.set(title, []);
+          flatShows.get(title).push(file);
+        }
+        for (const [name, files] of flatShows) {
+          await this.processShow(hostIndex, { ...category, name, time: 0 }, { ok: true, folders: [], files });
         }
       }
-
-      await mapConcurrent(folders, this.concurrency, async (folder) => {
-        if (this.isCancelled()) return;
-        if (this.isFolderProcessed(hostIndex, folder.href)) return;
-        const dirListing = await this.fetchH5aiDirectory(host, folder.href);
-        this.stats.scannedFolders++;
-        for (const file of dirListing.files) {
-          await this.processMovieFile(hostIndex, file.name, file.href, file.size);
-        }
-        this.markFolderProcessed(hostIndex, folder.href);
-      });
-
-      this.tickStep();
-      if (this.isSample) break;
-    }
-  }
-
-  async crawlServer9() {
-    const hostIndex = 3;
-    const host = this.hosts[hostIndex];
-    if (!host) return;
-    if (this.unreachableHosts && this.unreachableHosts.has(host)) {
-      this.report("skipping_host", { server: "9", host });
-      return;
-    }
-
-    const categories = [
-      "/DHAKA-FLIX-9/Awards & TV Shows/",
-      "/DHAKA-FLIX-9/Cartoons & Animations/",
-      "/DHAKA-FLIX-9/Documentary/",
-      "/DHAKA-FLIX-9/WWE Shows/"
-    ];
-
-    for (const catHref of categories) {
-      if (this.isCancelled()) return;
-      this.report("crawling", { server: "9", category: catHref });
-      const catListing = await this.fetchH5aiDirectory(host, catHref);
-      this.stats.scannedFolders++;
-
-      let folders = catListing.folders;
-      if (this.isSample) folders = folders.slice(0, 5);
-
-      for (const folder of folders) {
-        if (this.isCancelled()) return;
-        if (this.isFolderProcessed(hostIndex, folder.href)) continue;
-
-        const isTv = isTvCategoryName(catHref) || looksEpisodic(folder.name);
-        if (isTv && !this.moviesOnly) {
-          await this.processTvShowFolder(hostIndex, folder);
-        } else if (!this.tvOnly) {
-          const dirListing = await this.fetchH5aiDirectory(host, folder.href);
-          this.stats.scannedFolders++;
-          for (const file of dirListing.files) {
-            await this.processMovieFile(hostIndex, folder.name, file.href, file.size);
-          }
-          this.markFolderProcessed(hostIndex, folder.href);
-        }
-      }
-
-      this.tickStep();
-      if (this.isSample) break;
+      const folders = group.folders.filter((child) => !partition.test(child.name));
+      await mapConcurrent(this.select(folders, 3), this.concurrency, (folder) => this.processShow(hostIndex, folder));
     }
   }
 
   async run() {
     this.report("probing");
-    const probeResults = await this.probeHosts(this.serverRoots);
-    const reachable = probeResults.filter((p) => p.ok);
-    this.unreachableHosts = new Set(probeResults.filter((p) => !p.ok).map((p) => p.host));
-    this.report("probe_complete", { probeResults, reachableCount: reachable.length });
+    const listings = await Promise.all(this.hosts.map((_, i) => this.fetchDirectory(i, this.serverRoots[i], true)));
+    const probeResults = listings.map(({ ok, detail }, i) => ({
+      host: this.hosts[i], mount: this.serverRoots[i], ok, detail
+    }));
+    const reachableCount = probeResults.filter((probe) => probe.ok).length;
+    this.report("probe_complete", { probeResults, reachableCount });
 
-    this.report("starting");
-    await this.crawlServer14();
-    await this.crawlServer12();
-    await this.crawlServer7();
-    await this.crawlServer9();
+    const categories = listings.map((listing, hostIndex) => listing.folders
+      .map((folder) => ({
+        ...folder,
+        type: isTvCategoryName(folder.name) || /\b(?:anime|cartoons?)\b/i.test(folder.name) ? "tv" : "movie"
+      }))
+      .filter(({ type }) => (type !== "tv" || !this.moviesOnly) && (type !== "movie" || !this.tvOnly)));
+    this.totalSteps = categories.reduce((sum, folders) => sum + folders.length, 0);
+    if (reachableCount && !this.totalSteps && !this.isCancelled()) {
+      throw new Error("Reachable BDIX mounts returned no supported catalog categories.");
+    }
+
+    await Promise.all(categories.map(async (folders, hostIndex) => {
+      for (const category of folders) {
+        if (this.isCancelled()) return;
+        this.report("crawling", { server: SERVER_IDS[hostIndex] || String(hostIndex + 1), category: category.href });
+        const listing = await this.fetchDirectory(hostIndex, category.href);
+        if (listing.ok) {
+          const crawl = category.type === "tv" ? this.walkTv : this.walkMovies;
+          await crawl.call(this, hostIndex, category, listing);
+        }
+        this.doneSteps++;
+        this.report("category_complete");
+      }
+    }));
     this.report("completed", { progress: 100 });
-    return {
-      movies: this.catalogMovies,
-      tv: this.catalogTv,
-      stats: { ...this.stats },
-      probeResults
-    };
+    const completeHosts = new Set(probeResults.flatMap((probe, index) => (
+      probe.ok && categories[index].length && !this.failedHosts.has(index) ? [String(index)] : []
+    )));
+    let unseenLinks = 0;
+    if (this.audit && !this.isCancelled()) {
+      for (const key of this.tvOnly ? [] : this.audit.movie) {
+        if (completeHosts.has(key.slice(0, key.indexOf("|")))) unseenLinks++;
+      }
+      for (const key of this.moviesOnly ? [] : this.audit.tv) {
+        if (completeHosts.has(key.slice(0, key.indexOf("|")))) unseenLinks++;
+      }
+    }
+    return { movies: this.movies, tv: this.tv, stats: { ...this.stats }, probeResults, unseenLinks };
   }
 }
 

@@ -19,11 +19,7 @@
  */
 
 const http = require("http");
-const fs = require("fs");
-const path = require("path");
-
-// Base dir for mock catalog files
-const BASE = path.join(__dirname, "mock-catalog");
+const { nameFromUrl, safeDecode } = require("../util");
 
 // Directory tree: rootHref -> { folders: [{name, href}], files: [{name, href, size}] }
 const tree = {};
@@ -144,18 +140,32 @@ add(anime9, {
   ]
 });
 
+// Publish the same mount and parent directories that the real crawler discovers.
+for (const dir of Object.keys(tree)) {
+  let child = dir;
+  while (child.split("/").filter(Boolean).length > 1) {
+    const parent = child.slice(0, child.lastIndexOf("/", child.length - 2) + 1);
+    tree[parent] ||= { folders: [], files: [] };
+    if (!tree[parent].folders.some((entry) => safeDecode(entry.href) === child)) {
+      tree[parent].folders.push({ name: nameFromUrl(child) + "/", href: child });
+    }
+    child = parent;
+  }
+}
+
 function entryToH5ai(entry) {
   const isFolder = entry.name.endsWith("/");
   return {
     href: entry.href,
-    size: isFolder ? null : entry.size
+    size: isFolder ? null : entry.size,
+    time: 100
   };
 }
 
 function handleReq(body) {
   if (!body || !body.items || !body.items.href) return { items: [] };
   const target = body.items.href.endsWith("/") ? body.items.href : body.items.href + "/";
-  const children = tree[target] || tree[target.replace(/\/+$/, "/")] || { folders: [], files: [] };
+  const children = tree[safeDecode(target).replace(/\/+$/, "/")] || { folders: [], files: [] };
   return {
     items: [
       ...children.folders.map(entryToH5ai),

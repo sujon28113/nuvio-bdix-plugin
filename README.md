@@ -115,6 +115,21 @@ For TV series queries:
 
 ---
 
+## Sync the catalog from Windows
+
+Run these files on a laptop with BDIX access, Node.js 18 or later, and Git credentials that can push to `origin/main`.
+
+| Launcher | What it scans |
+|---|---|
+| [Sync Master.bat](Sync%20Master.bat) | Reads every discovered movie and series directory, including previously scanned folders. Use it to seed the local crawler or check the whole catalog. |
+| [Sync New Titles.bat](Sync%20New%20Titles.bat) | Discovers new titles and episodes and skips recently scanned leaf folders whose BDIX timestamps are unchanged. Its first run can take as long as a master run if the laptop has no crawl cache. |
+
+The quick sync revisits expired leaf folders on its next run. The longest cache lifetime is seven days. Use the master sync to check for changes sooner if a BDIX server left a folder timestamp unchanged. The master sync reports previously indexed links it could not find on fully scanned servers. Skipped servers and failed listings are tried again on later runs. A long run saves local checkpoints in `.cache`.
+
+Both files build the provider when catalog shards change and push generated catalog changes to `origin/main`. A run with no changes leaves GitHub as it is. To run locally, use `npm run index` for a quick sync or `npm run index:verify` for a full sync. To try a bounded live test, use `npm run index:sample`. Sample results go into a separate directory under `.cache`. Use `npm run index:test` for the local regression test and `npm run index:watch` for the dashboard.
+
+The crawler searches TMDB using folder names, filenames, release years, original languages, and alternate titles. For episodes with a title but no episode number, it can also look up the title in TMDB's season listing. Review entries in `index/unresolved.json` that still need confirmation. To assign a verified match, add the item's `key` to `index/overrides.json` under `entries` with its `tmdbId`. For an unresolved episode, use the show's key without the `:episodes` suffix and add an `episodes` object mapping the exact filename to a season–episode key such as `"2-5"`. Run either launcher to apply the decisions and publish the updated shards. The laptop's `.cache` holds the files needed to apply those decisions.
+
 ## ⚙️ TMDB API Key Configuration
 
 DhakaFlix searches media by title and year, whereas Nuvio provides numeric TMDB IDs. The plugin uses TMDB v3 API to resolve `tmdbId` to canonical title metadata.

@@ -83,46 +83,56 @@ function formatBytes(bytes) {
 function parseQuality(name) {
   if (!name) return "HD";
   const upper = String(name).toUpperCase();
-  if (upper.includes("2160P") || upper.includes("4K") || upper.includes("UHD")) return "4K";
+  if (/\b(?:2160P|4K|UHD)\b/.test(upper)) return "4K";
   if (upper.includes("1080P") || upper.includes("FHD")) return "1080p";
   if (upper.includes("720P")) return "720p";
-  if (upper.includes("480P") || upper.includes("SD")) return "480p";
+  if (/\b(?:480P|576P|SD)\b/.test(upper)) return "480p";
   if (upper.includes("CAM") || upper.includes("HDCAM") || upper.includes("TELESYNC") || /\bTC\b/.test(upper)) return "CAM";
   return "HD";
 }
 
 const QUALITY_TOKEN_RE = /\b(2160p|1080p|1080i|720p|480p|576p|4k|uhd|fhd|bluray|blu-ray|bdrip|brrip|web-dl|webdl|webrip|web|hdrip|hdtv|dvdrip|remux|amzn|nf|dsnp|hmax|hevc|x264|x265|h264|h265|10bit|hdr|hdr10|dts|aac|ac3|ddp|atmos|esub|dual|multi|imax)\b/i;
+const LANGUAGES = {
+  bangla: "bn", bengali: "bn", chinese: "zh", english: "en", french: "fr", german: "de",
+  hindi: "hi", japanese: "ja", kannada: "kn", korean: "ko", malayalam: "ml",
+  marathi: "mr", oriya: "or", odia: "or", punjabi: "pa", spanish: "es",
+  tamil: "ta", telugu: "te", urdu: "ur"
+};
+
+function sourceLanguage(href) {
+  const segments = href.split("/").filter(Boolean).map(safeDecode);
+  // A language collection identifies the source more reliably than audio tracks.
+  for (const segment of segments.slice(1, -1)) {
+    const match = segment.match(/^([A-Za-z]+)\s+(?:Language|TV\s+&\s+WEB\s+Series)$/i);
+    if (match && Object.hasOwn(LANGUAGES, match[1].toLowerCase())) return LANGUAGES[match[1].toLowerCase()];
+  }
+  const filename = segments.at(-1) || "";
+  const match = filename.match(/\b(?:19|20)\d{2}[)\]]?[.\s]+([A-Za-z]+)(?=[.\s]+(?:\d{3,4}p|uncut|ds4k)\b)/i);
+  if (match && Object.hasOwn(LANGUAGES, match[1].toLowerCase())) return LANGUAGES[match[1].toLowerCase()];
+  return "";
+}
 
 /**
  * Extracts a clean title and release year from a folder or file name.
  */
 function extractTitleAndYear(rawName) {
-  const name = safeDecode(rawName || "").replace(/\/+$/, "").trim();
-
-  let year = null;
-  const bracket = name.match(/\((?:TV\s+Series\s+)?([12]\d{3})(?:[–-]\d{4}|[–-]\s*)?\)/i);
-  if (bracket) {
-    year = bracket[1];
-  } else {
-    const years = name.match(/\b(19\d{2}|20\d{2})\b/g);
-    if (years && years.length) year = years[years.length - 1];
-  }
-
-  let title = name.replace(/^\d{1,3}\.\s*/, "");
-  title = title.replace(/\s*\((?:TV\s+Series\s+)?[12]\d{3}[^)]*?\).*$/i, "");
-  if (year && title.includes(year)) title = title.split(year)[0];
-
-  title = title.replace(/\[[^\]]*\]/g, " ");
-  let cut = null;
-  const tokenMatch = title.match(QUALITY_TOKEN_RE);
-  if (tokenMatch && tokenMatch.index > 0) {
-    cut = title.slice(0, tokenMatch.index);
-  }
-  if (cut !== null && cut.trim().length >= 2) title = cut;
-
-  title = title
+  const name = safeDecode(rawName || "").replace(/\/+$/, "").trim()
+    .replace(/\.(?:mkv|mp4|m4v|avi|webm|ts)$/i, "")
+    .replace(/^\d{1,3}\.\s+/, "");
+  const clean = name.replace(/[._]+/g, " ");
+  const taggedYear = clean.match(/[([]\s*(?:TV\s+(?:Mini\s+)?Series\s+)?((?:19|20)\d{2})(?:\s*[–—-][^\])]*?)?\s*[\])]/i);
+  const releaseTag = clean.match(/\b(?:[sS]\d{1,2}(?:[eE]\d{1,3})?|\d{1,2}x\d{1,3}|season\s+\d{1,2})\b|\b(?:episode|ep)\s+\d{1,3}\b/i);
+  const quality = clean.match(QUALITY_TOKEN_RE);
+  const metadataStart = Math.min(...[releaseTag, quality].filter((tag) => tag?.index > 0).map((tag) => tag.index), clean.length);
+  const untaggedYear = [...clean.slice(0, metadataStart).matchAll(/\b((?:19|20)\d{2})\b/g)]
+    .filter((match) => match.index > 0 && !/[\p{L}\p{N}]\s*[-:]\s*$/u.test(clean.slice(0, match.index)))
+    .at(-1);
+  const yearMatch = taggedYear?.index > 0 ? taggedYear : untaggedYear;
+  const year = yearMatch?.[1] || null;
+  const title = clean.slice(0, Math.min(yearMatch?.index ?? clean.length, metadataStart))
+    .replace(/\[[^\]]*\]/g, " ")
     .replace(/[._]+/g, " ")
-    .replace(/\s+[-–—]\s*$/, "")
+    .replace(/[\s([–—-]+$/, "")
     .replace(/\s+/g, " ")
     .trim();
 
@@ -144,6 +154,9 @@ function extractSeasonEpisode(fileName) {
 
   const eOnly = name.match(/(?:^|[^a-z0-9])e(\d{2,3})(?![a-z0-9])/i);
   if (eOnly) return { season: null, episode: parseInt(eOnly[1], 10) };
+
+  const numbered = name.match(/^(\d{1,3})(?=\.\s+|\.(?:mkv|mp4|m4v|avi|webm|ts)$|\s*[-–—]\s+|[.\s]+(?:2160p|1080p|720p|480p)\b)/i);
+  if (numbered) return { season: null, episode: parseInt(numbered[1], 10) };
 
   return null;
 }
@@ -182,7 +195,7 @@ function isTvCategoryName(name) {
 function isBucketName(name) {
   const clean = safeDecode(name || "").trim();
   if (!clean) return true;
-  if (/^\(\s*(?:19|20)\d{2}\s*\)(?:\s+\d{3,4}p)?(?:\s+\w+)?$/i.test(clean)) return true;
+  if (/^\(\s*(?:19|20)\d{2}(?:\s*[-–—]\s*(?:19|20)\d{2})?\s*\)(?:\s+\d{3,4}p)?(?:\s*&?\s*(?:before|after))?$/i.test(clean)) return true;
   if (/^(?:19|20)\d{2}(?:\s+\d{3,4}p)?$/i.test(clean)) return true;
   const withoutQuality = clean.replace(QUALITY_TOKEN_RE, " ").replace(/[\[\]()._\-–—]/g, " ").trim();
   if (withoutQuality.length === 0) return true;
@@ -230,6 +243,7 @@ module.exports = {
   isVideoFile,
   formatBytes,
   parseQuality,
+  sourceLanguage,
   extractTitleAndYear,
   extractSeasonEpisode,
   looksEpisodic,
