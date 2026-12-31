@@ -919,6 +919,144 @@ async function runAllTests() {
     assert(results[0].url.includes("S02E03"));
   });
 
+  await itAsync("Encoded season folders skip the show root and retain both qualities", async () => {
+    const directories = [];
+    const plugin = loadPlugin(async (url, options) => {
+      if (url.includes("themoviedb.org")) return jsonResponse(title);
+      if (options.method === "POST") return jsonResponse({ search: [
+        { href: "/TV/Alpine%20River/" },
+        { href: "/TV/Other/Season%202/" },
+        { href: "/TV/Alpine%20River/Season%202/" }
+      ] });
+      directories.push(url);
+      const files = ["Episode.03.720p.mkv", "S02E03.1080p.mkv", "S02E04.mkv"];
+      return { ok: true, text: async () => files.map(f => `<a href="${f}">${f}</a>`).join("") };
+    });
+    const streams = await plugin.getStreams("990000", "tv", 2, 3);
+    assert.strictEqual(directories.length, 1);
+    assert(directories[0].endsWith("/Alpine%20River/Season%202/"));
+    assert.strictEqual(streams.length, 2);
+    assert.strictEqual(streams[0].quality, "1080p");
+    assert.strictEqual(streams[1].quality, "720p");
+  });
+
+  await itAsync("Direct relative episode files require a matching show and season", async () => {
+    const urls = [];
+    const plugin = loadPlugin(async url => {
+      urls.push(url);
+      if (url.includes("themoviedb.org")) return jsonResponse(title);
+      return jsonResponse({ search: [
+        { href: "/TV/Other/S02/03.mkv" },
+        { href: "/TV/Alpine%20River/S03/E03.mkv" },
+        { href: "/TV/Alpine%20River/S02/S03E03.mkv" },
+        { href: "/TV/Alpine%20River/S02/EP03.mkv" }
+      ] });
+    });
+    const streams = await plugin.getStreams("990000", "series", 2, 3);
+    assert.strictEqual(streams.length, 1);
+    assert(streams[0].url.endsWith("/S02/EP03.mkv"));
+    assert.strictEqual(urls.length, 2);
+  });
+
+  await itAsync("Gaps in numbered season and episode lists do not return an adjacent file", async () => {
+    const plugin = loadPlugin(async (url, options) => {
+      if (url.includes("themoviedb.org")) return jsonResponse(title);
+      if (options.method === "POST") return jsonResponse({ search: [{ href: "/Alpine River/" }] });
+      const html = url.includes("Season")
+        ? '<a href="E01.mkv">E01</a><a href="E03.mkv">E03</a>'
+        : '<a href="Season1/">Season 1</a><a href="Season3/">Season 3</a>';
+      return { ok: true, text: async () => html };
+    });
+    assert.strictEqual((await plugin.getStreams("990000", "tv", 1, 2)).length, 0);
+    assert.strictEqual((await plugin.getStreams("990000", "tv", 2, 1)).length, 0);
+  });
+
+  await itAsync("Repeated empty searches reuse the short-lived cache", async () => {
+    let calls = 0;
+    const plugin = loadPlugin(async url => {
+      if (url.includes("themoviedb.org")) return jsonResponse(title);
+      calls++;
+      return jsonResponse({ search: [] });
+    });
+    await plugin.getStreams("990000", "movie");
+    await plugin.getStreams("990000", "movie");
+    assert.strictEqual(calls, 2);
+  });
+
+  await itAsync("Backup finds an episode before a stalled primary finishes", async () => {
+    let release;
+    const stalled = new Promise(resolve => { release = resolve; });
+    let finished = false;
+    const plugin = loadPlugin(async url => {
+      if (url.includes("themoviedb.org")) return jsonResponse(title);
+      if (url.includes("50.12/")) {
+        await stalled;
+        finished = true;
+      }
+      return jsonResponse({ search: url.includes("50.9/")
+        ? [{ href: "/Alpine River S01E01.mkv", size: 12345 }] : [] });
+    });
+    const safety = setTimeout(release, 2000);
+    try {
+      const streams = await plugin.getStreams("990000", "tv", 1, 1);
+      assert.strictEqual(streams.length, 1);
+      assert.strictEqual(finished, false);
+    } finally {
+      clearTimeout(safety);
+      release();
+    }
+  });
+
+  it("Bengali films and documentaries prioritize their dedicated collections", () => {
+    assert.strictEqual(routeServers("movie", {original_language: "bn"}).primary[0].id, "7");
+    const documentaries = routeServers("movie", {original_language: "en", genre_ids: [99]});
+    assert.strictEqual(documentaries.primary[0].id, "9");
+    assert(documentaries.fallback.some(host => host.id === "7"));
+  });
+
+  it("Temporary failures use bounded retry delays and recover after success", () => {
+    const host = "test-host";
+    const originalNow = Date.now;
+    let now = 0;
+    Date.now = () => now;
+    try {
+      markHostDead(host);
+      markHostDead(host);
+      now += 15000;
+      assert(!isHostDead(host));
+      markHostDead(host);
+      now += 15000;
+      assert(isHostDead(host));
+      now += 15000;
+      assert(!isHostDead(host));
+      markHostAlive(host);
+      markHostDead(host);
+      now += 15000;
+      assert(!isHostDead(host));
+    } finally {
+      Date.now = originalNow;
+      markHostAlive(host);
+    }
+  });
+
+  await itAsync("A timerless TV host can recover from a server error without a full restart", async () => {
+    let attempts = 0;
+    const plugin = loadPlugin(async url => {
+      if (url.includes("themoviedb.org")) return jsonResponse(title);
+      if (url.includes("50.14/")) {
+        attempts++;
+        return { ok: false, status: 503 };
+      }
+      return jsonResponse({ search: [{ href: "/Alpine River 1080p.mkv", size: 5000 }] });
+    }, false);
+    for (const id of ["990000", "990001"]) {
+      const streams = await plugin.getStreams(id, "movie");
+      assert.strictEqual(streams.length, 1);
+      assert(streams[0].url.includes("50.7/"));
+    }
+    assert.strictEqual(attempts, 1);
+  });
+
   // ---------------------------------------------------------------------------
   // Final Summary
   // ---------------------------------------------------------------------------

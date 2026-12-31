@@ -22,14 +22,12 @@ const FALLBACK_TMDB_KEY = "e6333b32409e02a4a6eba6fb7ff866bb";
 import { USER_AGENT, DEBUG } from "./constants.js";
 import { lookupStaticIndex } from "./indexClient.js";
 import { getTmdbMetadata } from "./tmdb.js";
+import { BoundedCache } from "./cache.js";
 import { routeServers } from "./routing.js";
 import { parseMediaMetadata, formatStreamTitle, sortStreams } from "./parser.js";
 import {
   generateSearchQueries,
   nameFromUrl,
-  cleanFileName,
-  parseQuality,
-  extractMediaTags,
   normalizeStreamUrl,
   isVideoFile
 } from "./utils.js";
@@ -38,6 +36,8 @@ import {
   fetchDirectoryEntries,
   isTitleMatch,
   scoreMatch,
+  hasSeasonNumber,
+  hasEpisodeNumber,
   matchesSeasonFolder,
   matchesEpisodeFile
 } from "./h5ai.js";
@@ -133,18 +133,19 @@ async function getStreams(tmdbId, mediaType = "movie", season = null, episode = 
       return [];
     }
 
-    // 4. Generate search queries
+    // Prefer the host that last supplied an episode for this series.
     const searchQueries = generateSearchQueries(meta.title, meta.original_title);
+    const preferred = type === "tv" ? showHosts.get(String(tmdbId)) : null;
 
-    // 5. Smart Server Routing: Prioritize servers matching language & genre
     const { primary, fallback } = routeServers(type, meta);
 
-    const search = servers => searchGroup(
-      servers, searchQueries, type, meta, targetSeason, targetEpisode
-    );
-    const streams = await search(primary);
-    if (streams.length || !fallback.length) return streams;
-    return await search(fallback);
+    if (preferred) {
+      const group = primary.includes(preferred) ? primary : fallback;
+      const index = group.indexOf(preferred);
+      if (index >= 0) primary.unshift(group.splice(index, 1)[0]);
+    }
+    return await searchGroup(primary, fallback, searchQueries, type, meta,
+      targetSeason, targetEpisode, String(tmdbId));
   } catch (error) {
     console.error(`[DhakaFlix] Unexpected error in getStreams: ${error.message}`);
     return [];
@@ -155,16 +156,22 @@ async function getStreams(tmdbId, mediaType = "movie", season = null, episode = 
 // without holding the result for a slow host's entire network timeout.
 const EXTRA_RESULTS_MS = 250;
 
-async function searchGroup(servers, queries, type, meta, season, episode) {
+// Start backups if primary servers are still silent, or immediately on a miss.
+const BACKUP_DELAY_MS = 450;
+const showHosts = new BoundedCache(24, 10 * 60 * 1000);
+
+async function searchGroup(primary, fallback, queries, type, meta, season, episode, id) {
   const streams = new Map();
   const canSchedule = typeof setTimeout === "function" && typeof clearTimeout === "function";
   let timer;
   let finish;
   let closed = false;
+  const isClosed = () => closed;
   const grace = new Promise(resolve => { finish = resolve; });
 
-  function collect(results) {
-    if (closed) return;
+  function collect(server, results) {
+    if (closed || !results.length) return;
+    if (type === "tv" && !streams.size) showHosts.set(id, server);
     for (const stream of results) {
       if (stream.url && !streams.has(stream.url)) streams.set(stream.url, stream);
     }
@@ -174,25 +181,25 @@ async function searchGroup(servers, queries, type, meta, season, episode) {
   }
 
   async function search(server, query, seen) {
-    const items = await searchServer(server, query, meta.title);
+    const items = await searchServer(server, query, meta.title, isClosed);
     if (closed || !items.length) return;
-    // Title aliases often return the same files and directories.
-    const candidates = items.filter(item => {
+    const emit = results => collect(server, results);
+    const candidates = seen ? items.filter(item => {
       if (!item || !item.href || seen.has(item.href)) return false;
       seen.add(item.href);
       return true;
-    });
+    }) : items;
     if (type === "movie") {
-      await processMovieItems(server, candidates, meta, collect, canSchedule);
+      await processMovieItems(server, candidates, meta, emit, canSchedule);
     } else {
-      await processTvItems(server, candidates, meta, season, episode, collect);
+      await processTvItems(server, candidates, meta, season, episode, emit, isClosed);
     }
   }
 
-  const tasks = [];
-  try {
+  async function run(servers) {
+    const tasks = [];
     for (const server of servers) {
-      const seen = new Set();
+      const seen = queries.length > 1 ? new Set() : null;
       for (const query of queries) {
         const task = search(server, query, seen).catch(error => {
           if (DEBUG) console.log(`[DhakaFlix] ${server.name}: ${error.message}`);
@@ -200,17 +207,33 @@ async function searchGroup(servers, queries, type, meta, season, episode) {
         if (canSchedule) {
           tasks.push(task);
         } else {
-          // Timerless TV bridges can block JS on every native fetch.
           await task;
-          if (streams.size) return sortStreams(Array.from(streams.values()));
+          if (streams.size) return;
         }
       }
     }
-    await Promise.race([Promise.all(tasks), grace]);
+    await Promise.all(tasks);
+  }
+
+  let backupTimer;
+  try {
+    const main = run(primary);
+    if (fallback.length && canSchedule) {
+      const delay = new Promise(resolve => {
+        backupTimer = setTimeout(resolve, BACKUP_DELAY_MS);
+      });
+      await Promise.race([main, delay, grace]);
+    } else if (!canSchedule) {
+      await main;
+    }
+    const pending = [main];
+    if (!streams.size && fallback.length) pending.push(run(fallback));
+    await Promise.race([Promise.all(pending), grace]);
     return sortStreams(Array.from(streams.values()));
   } finally {
     closed = true;
     if (timer !== undefined) clearTimeout(timer);
+    if (backupTimer !== undefined) clearTimeout(backupTimer);
   }
 }
 
@@ -219,6 +242,7 @@ async function processMovieItems(server, items, meta, collect, canSchedule) {
   const candidateFolders = [];
 
   for (const item of items) {
+    if (!item || !item.href) continue;
     const rawName = nameFromUrl(item.href);
 
     // Case A: Direct video file returned by h5ai search
@@ -262,54 +286,57 @@ async function processMovieItems(server, items, meta, collect, canSchedule) {
   }));
 }
 
-async function processTvItems(server, items, meta, targetSeason, targetEpisode, collect) {
+// A season directory may be named simply "Season 2". Check its parent
+// against the show title instead of tokenizing the entire server path.
+function parentPath(href) {
+  const end = href.endsWith("/") ? href.length - 1 : href.length;
+  return href.slice(0, href.lastIndexOf("/", end - 1) + 1);
+}
+
+async function processTvItems(server, items, meta, targetSeason, targetEpisode, collect, closed) {
   const streams = [];
-  // Step A: Check if search results already contain direct matching episode files
-  for (const item of items) {
-    if (isVideoFile(item.href)) {
-      const rawName = nameFromUrl(item.href);
-      if (
-        matchesEpisodeFile(rawName, targetSeason, targetEpisode, false) &&
-        isTitleMatch(rawName, meta.title, null, "tv")
-      ) {
-        addStreamResult(server, streams, rawName, item.href, item.size);
-      }
-    }
-  }
-
-  // If direct episode files were found in search, no folder crawling is required
-  if (streams.length > 0) {
-    collect(streams);
-    return;
-  }
-
-  // Step B: Check directories
   const matchingSeasonFolders = [];
   const candidateShowFolders = [];
+  const matchesShow = name => isTitleMatch(name, meta.title, null, "tv");
+  // Adjacent files usually share the same encoded season path.
+  let lastParent;
+  let verifiedParent;
 
   for (const item of items) {
-    const isFolder = item.size == null || item.href.endsWith("/");
-    if (!isFolder) continue;
-
+    if (!item || !item.href) continue;
     const rawName = nameFromUrl(item.href);
-
-    // Is this a direct Season folder matching targetSeason? (e.g. /Show/Season 01/)
-    if (
-      matchesSeasonFolder(rawName, targetSeason) &&
-      isTitleMatch(item.href, meta.title, null, "tv")
-    ) {
-      matchingSeasonFolders.push({ href: item.href, name: rawName });
+    if (isVideoFile(item.href)) {
+      // Files named "Episode 3" are safe to use when the path confirms
+      // both the season and show. Reject conflicting explicit numbering.
+      const parent = parentPath(item.href);
+      if (parent !== lastParent) {
+        lastParent = parent;
+        const folder = nameFromUrl(parent);
+        const inSeason = matchesSeasonFolder(folder, targetSeason);
+        verifiedParent = inSeason && (matchesShow(folder) || matchesShow(nameFromUrl(parentPath(parent))));
+      }
+      if (!matchesEpisodeFile(rawName, targetSeason, targetEpisode, verifiedParent)) continue;
+      if (verifiedParent || matchesShow(rawName)) {
+        addStreamResult(server, streams, rawName, item.href, item.size);
+      }
       continue;
     }
+    if (streams.length || (item.size != null && !item.href.endsWith("/"))) continue;
 
-    // Is this the TV show root folder?
-    if (isTitleMatch(rawName, meta.title, null, "tv")) {
+    if (matchesSeasonFolder(rawName, targetSeason) &&
+        (matchesShow(rawName) || matchesShow(nameFromUrl(parentPath(item.href))))) {
+      matchingSeasonFolders.push(item);
+    } else if (!hasSeasonNumber(rawName) && matchesShow(rawName)) {
       candidateShowFolders.push({
         href: item.href,
-        name: rawName,
         score: scoreMatch(rawName, meta.title, meta.year)
       });
     }
+  }
+
+  if (streams.length) {
+    collect(streams);
+    return;
   }
 
   // Follow each show to its season as soon as that directory arrives.
@@ -321,16 +348,20 @@ async function processTvItems(server, items, meta, targetSeason, targetEpisode, 
 
   await Promise.allSettled(folders.slice(0, 2).map(async folder => {
     let listing = await fetchDirectoryEntries(server, folder.href);
+    if (closed()) return;
     let inSeason = direct;
     if (!direct && listing.folders.length) {
-      const season = listing.folders.find(f => matchesSeasonFolder(f.name, targetSeason))
-        || listing.folders.slice().sort((a, b) =>
+      let season = listing.folders.find(f => matchesSeasonFolder(f.name, targetSeason));
+      if (!season && !listing.folders.some(f => hasSeasonNumber(f.name))) {
+        season = listing.folders.slice().sort((a, b) =>
           a.name.localeCompare(b.name, undefined, { numeric: true })
         )[targetSeason - 1];
+      }
       if (!season) return;
       listing = await fetchDirectoryEntries(server, season.href);
       inSeason = true;
     }
+    if (closed()) return;
     const matches = [];
     matchAndAddEpisode(server, matches, listing.files, targetSeason, targetEpisode, inSeason);
     collect(matches);
@@ -355,8 +386,10 @@ function matchAndAddEpisode(
     }
   }
 
-  // 2. Sequential file index fallback if in verified season folder
-  if (streams.length === 0 && isInSeasonFolder && files.length >= targetEpisode) {
+  // Ordinal fallback is only safe for unnumbered listings. E01, E03
+  // must never produce E03 when the caller asks for missing E02.
+  if (!streams.length && isInSeasonFolder && files.length >= targetEpisode &&
+      !files.some(file => hasEpisodeNumber(file.name))) {
     const sortedFiles = files.slice().sort((a, b) =>
       a.name.localeCompare(b.name, undefined, { numeric: true })
     );

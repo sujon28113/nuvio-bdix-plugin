@@ -191,7 +191,10 @@ export async function lookupStaticIndex(tmdbId, mediaType = "movie", season = nu
     for (const entry of entries) {
       // Entry format: [hostIndex, relativePath, quality, size]
       const hostIndex = entry[0];
-      const relativePath = entry[1];
+      // Only bundled TV shards use directory references. Remote shards
+      // keep the original full path format.
+      const path = entry[1];
+      const relativePath = Array.isArray(path) ? shard.directories[path[0]] + path[1] : path;
       const quality = entry[2] || "HD";
       const size = entry[3] || null;
 

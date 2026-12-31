@@ -25,7 +25,7 @@ export class BoundedCache {
     return entry.value;
   }
 
-  set(key, value) {
+  set(key, value, ttlMs = this.ttlMs) {
     if (this.map.has(key)) {
       this.map.delete(key);
     } else if (this.map.size >= this.maxEntries) {
@@ -38,7 +38,7 @@ export class BoundedCache {
 
     this.map.set(key, {
       value,
-      expiry: Date.now() + this.ttlMs
+      expiry: Date.now() + ttlMs
     });
   }
 

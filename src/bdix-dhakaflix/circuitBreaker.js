@@ -1,45 +1,21 @@
-/**
- * In-Memory Dead-Host Circuit Breaker
- * Skips unreachable or timed-out BDIX servers immediately for 10 minutes.
- */
+// A transient timeout should not disable a server for the whole session.
+// Parallel failures during the same cooldown count as one failed attempt.
+const failures = new Map();
+const FIRST_RETRY_MS = 15000;
+const MAX_RETRY_MS = 120000;
 
-const deadHosts = new Map();
-const DEAD_HOST_TTL_MS = 10 * 60 * 1000; // 10 minutes
-
-/**
- * Checks if a host is currently marked as dead / unreachable.
- *
- * @param {string} hostUrl
- * @returns {boolean}
- */
 export function isHostDead(hostUrl) {
-  if (!hostUrl) return false;
-  const deadUntil = deadHosts.get(hostUrl);
-  if (!deadUntil) return false;
-
-  if (Date.now() > deadUntil) {
-    deadHosts.delete(hostUrl);
-    return false;
-  }
-  return true;
+  const state = failures.get(hostUrl);
+  return !!state && Date.now() < state.retryAt;
 }
 
-/**
- * Marks a host as dead for 10 minutes after a timeout or connection failure.
- *
- * @param {string} hostUrl
- */
 export function markHostDead(hostUrl) {
-  if (!hostUrl) return;
-  deadHosts.set(hostUrl, Date.now() + DEAD_HOST_TTL_MS);
+  if (!hostUrl || isHostDead(hostUrl)) return;
+  const previous = failures.get(hostUrl);
+  const delay = previous ? Math.min(previous.delay * 2, MAX_RETRY_MS) : FIRST_RETRY_MS;
+  failures.set(hostUrl, { delay, retryAt: Date.now() + delay });
 }
 
-/**
- * Resets host state when a request succeeds.
- *
- * @param {string} hostUrl
- */
 export function markHostAlive(hostUrl) {
-  if (!hostUrl) return;
-  deadHosts.delete(hostUrl);
+  failures.delete(hostUrl);
 }

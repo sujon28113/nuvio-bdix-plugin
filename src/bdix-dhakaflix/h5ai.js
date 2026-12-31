@@ -81,13 +81,13 @@ async function executeSearchRequest(server, href, query) {
       REQUEST_TIMEOUT_MS
     );
 
-    if (!data || !Array.isArray(data.search)) return [];
+    if (!data || !Array.isArray(data.search)) return null;
 
     markHostAlive(server.mainUrl);
     return data.search;
   } catch (error) {
     markHostDead(server.mainUrl);
-    return [];
+    return null;
   }
 }
 
@@ -98,16 +98,11 @@ async function executeSearchRequest(server, href, query) {
  * @param {object} server - Server configuration object
  * @param {string} query - Search query string
  * @param {string} [targetTitle=""] - Canonical media title
+ * @param {function} [closed] - Whether the caller has already returned results
  * @returns {Promise<Array<{ href: string, size: number|null, managed?: boolean }>>}
  */
-export async function searchServer(server, query, targetTitle = "") {
-  if (!server || !query) return [];
-
-  // Check Circuit Breaker
-  if (isHostDead(server.mainUrl)) {
-    if (DEBUG) console.log(`[DhakaFlix] Skipping dead server: ${server.name}`);
-    return [];
-  }
+export async function searchServer(server, query, targetTitle = "", closed = () => false) {
+  if (!server || !query || isHostDead(server.mainUrl)) return [];
 
   const searchHref = getServerSearchHref(server, targetTitle || query);
   const cacheKey = `search_${server.id}_${searchHref}_${query.toLowerCase().trim()}`;
@@ -119,6 +114,8 @@ export async function searchServer(server, query, targetTitle = "") {
 
   // 1. Primary search
   let results = await executeSearchRequest(server, searchHref, query);
+  if (closed()) return [];
+  const validPartition = results !== null;
 
   // 2. Server 12 fallback if partitioned search found 0 results
   if (
@@ -134,12 +131,14 @@ export async function searchServer(server, query, targetTitle = "") {
     );
   }
 
-  if (results && results.length > 0) {
+  // Cache genuine empty searches briefly, never transport failures.
+  // Keep very large result sets out of the long-lived TV cache.
+  if (results && results.length && results.length <= 500) {
     memoryCache.set(cacheKey, results);
-    return results;
+  } else if (validPartition && results && !results.length) {
+    memoryCache.set(cacheKey, results, 30000);
   }
-
-  return [];
+  return results || [];
 }
 
 /**
@@ -151,19 +150,12 @@ export async function searchServer(server, query, targetTitle = "") {
  * @returns {Promise<{ folders: Array<{ name: string, href: string }>, files: Array<{ name: string, href: string }> }>}
  */
 export async function fetchDirectoryEntries(server, folderHref) {
-  if (!server || !folderHref) return { folders: [], files: [] };
-
-  if (isHostDead(server.mainUrl)) {
-    return { folders: [], files: [] };
-  }
-
-  const cacheKey = `dir_${server.id}_${folderHref}`;
-  const cached = memoryCache.get(cacheKey);
-  if (cached) {
-    return cached;
-  }
+  if (!server || !folderHref || isHostDead(server.mainUrl)) return { folders: [], files: [] };
 
   const targetUrl = normalizeStreamUrl(server.mainUrl, folderHref);
+  const cacheKey = "dir_" + targetUrl;
+  const cached = memoryCache.get(cacheKey);
+  if (cached) return cached;
 
   try {
     const html = await fetchData(
@@ -186,7 +178,8 @@ export async function fetchDirectoryEntries(server, folderHref) {
     const result = parseDirectoryHtml(html, folderHref);
 
     markHostAlive(server.mainUrl);
-    memoryCache.set(cacheKey, result);
+    const count = result.files.length + result.folders.length;
+    if (count && count <= 500) memoryCache.set(cacheKey, result);
     return result;
   } catch (error) {
     markHostDead(server.mainUrl);
@@ -335,6 +328,8 @@ const STOP_WORDS = new Set(["the", "a", "an", "of", "and", "in", "to", "for", "w
 export function isTitleMatch(candidateName, targetTitle, targetYear, mediaType = "movie") {
   if (!candidateName || !targetTitle) return false;
 
+  if (mediaType === "movie" && (FULL_EPISODE.test(candidateName) || CROSS_EPISODE.test(candidateName))) return false;
+
   // Clean trailing release group at end (e.g. -MsMod, -mkvC)
   let cleanCand = candidateName.replace(/-[a-zA-Z0-9]+(\.[a-zA-Z0-9]+)?$/, "");
 
@@ -418,62 +413,32 @@ export function scoreMatch(candidateName, targetTitle, targetYear) {
   return score;
 }
 
-/**
- * Checks if a season folder name matches targetSeason number.
- *
- * @param {string} folderName
- * @param {number} targetSeason
- * @returns {boolean}
- */
-export function matchesSeasonFolder(folderName, targetSeason) {
-  if (!folderName) return false;
-  const match = folderName.match(/(?:season|series|s)\s*0*(\d+)/i);
-  if (match) {
-    return parseInt(match[1], 10) === targetSeason;
-  }
-  return false;
+const SEASON = /(?:^|[^a-z0-9])(?:season|series|s)[.\s_-]*(\d{1,3})(?!\d|e\d)/i;
+const NUMERIC_SEASON = /^\s*(\d{1,3})\s*$/;
+const FULL_EPISODE = /s(?:eason)?[.\s_-]*(\d+)[.\s_-]*e(?:pisode|p)?[.\s_-]*(\d+)/i;
+const CROSS_EPISODE = /(?:^|[^a-z0-9])(\d{1,2})x(\d{1,3})(?![a-z0-9])/i;
+const EPISODE = /(?:^|[^a-z0-9])(?:episode|ep|e)[.\s_-]*(\d+)(?![a-z0-9])/i;
+const NUMBER = /(?:^|[\s._\-\[])0*(\d{1,3})(?:[\s._\-\]]|$)/;
+
+export function hasSeasonNumber(name) {
+  return SEASON.test(name) || NUMERIC_SEASON.test(name);
 }
 
-/**
- * Checks if a filename matches targetSeason and targetEpisode.
- *
- * @param {string} fileName
- * @param {number} targetSeason
- * @param {number} targetEpisode
- * @param {boolean} isInSeasonFolder
- * @returns {boolean}
- */
-export function matchesEpisodeFile(fileName, targetSeason, targetEpisode, isInSeasonFolder = false) {
-  if (!fileName) return false;
+export function matchesSeasonFolder(name, season) {
+  if (!name) return false;
+  const match = SEASON.exec(name) || NUMERIC_SEASON.exec(name);
+  return !!match && Number(match[1]) === season;
+}
 
-  // 1. Check standard S01E05 pattern
-  const sxxExxMatch = fileName.match(/[sS]0*(\d+)[.\s_-]*[eE]0*(\d+)/i);
-  if (sxxExxMatch) {
-    const s = parseInt(sxxExxMatch[1], 10);
-    const e = parseInt(sxxExxMatch[2], 10);
-    return s === targetSeason && e === targetEpisode;
-  }
+export function hasEpisodeNumber(name) {
+  return FULL_EPISODE.test(name) || CROSS_EPISODE.test(name) || EPISODE.test(name) || NUMBER.test(name);
+}
 
-  // 2. Check 1x05 pattern
-  const xMatch = fileName.match(/\b0*(\d+)[xX]0*(\d+)\b/);
-  if (xMatch) {
-    const s = parseInt(xMatch[1], 10);
-    const e = parseInt(xMatch[2], 10);
-    return s === targetSeason && e === targetEpisode;
-  }
-
-  // 3. If already inside the correct season folder:
-  if (isInSeasonFolder) {
-    const epMatch = fileName.match(/(?:ep|episode|e)[.\s_-]*0*(\d+)\b/i);
-    if (epMatch) {
-      return parseInt(epMatch[1], 10) === targetEpisode;
-    }
-
-    const numMatch = fileName.match(/(?:^|[\s._\-\[])0*(\d{1,3})(?:[\s._\-\]]|$)/);
-    if (numMatch) {
-      return parseInt(numMatch[1], 10) === targetEpisode;
-    }
-  }
-
-  return false;
+export function matchesEpisodeFile(name, season, episode, inSeason = false) {
+  if (!name) return false;
+  const full = FULL_EPISODE.exec(name) || CROSS_EPISODE.exec(name);
+  if (full) return Number(full[1]) === season && Number(full[2]) === episode;
+  if (!inSeason) return false;
+  const relative = EPISODE.exec(name) || NUMBER.exec(name);
+  return !!relative && Number(relative[1]) === episode;
 }

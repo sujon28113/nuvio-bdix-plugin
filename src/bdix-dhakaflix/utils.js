@@ -32,14 +32,17 @@ export function cleanTitle(title) {
  */
 export function nameFromUrl(href) {
   if (!href) return "";
-  let hrefDecoded = href;
+  // Search results can contain thousands of long, encoded paths.
+  // Only decode the component actually used by the title matcher.
+  let end = href.length;
+  while (end && href[end - 1] === "/") end--;
+  const name = href.slice(href.lastIndexOf("/", end - 1) + 1, end);
+  if (!name.includes("%")) return name;
   try {
-    hrefDecoded = decodeURIComponent(href);
-  } catch (e) {
-    // Keep raw string if URI malformed
+    return decodeURIComponent(name);
+  } catch {
+    return name;
   }
-  const match = hrefDecoded.match(/.*\/([^\/]+)(?:\/[^\/]*)*$/);
-  return match && match[1] ? match[1] : hrefDecoded;
 }
 
 /**
@@ -106,8 +109,10 @@ export function normalizeStreamUrl(baseUrl, rawPath) {
  */
 export function isVideoFile(pathOrName) {
   if (!pathOrName) return false;
-  const clean = pathOrName.split("?")[0].split("#")[0].toLowerCase();
-  return VIDEO_EXTENSIONS.some((ext) => clean.endsWith(ext));
+  const query = pathOrName.indexOf("?");
+  const path = query < 0 ? pathOrName : pathOrName.slice(0, query);
+  const dot = path.lastIndexOf(".");
+  return dot >= 0 && path.length - dot <= 5 && VIDEO_EXTENSIONS.includes(path.slice(dot).toLowerCase());
 }
 
 /**
@@ -267,7 +272,9 @@ async function readBody(url, options, timeoutMs, format) {
   if (controller) init.signal = controller.signal;
 
   const request = fetch(url, init).then(response => {
-    if (response.status === 0) throw new Error("Network failure");
+    if (response.status === 0 || response.status === 429 || response.status >= 500) {
+      throw new Error("Provider unavailable: " + response.status);
+    }
     return response.ok ? response[format]() : null;
   });
   // Some Nuvio hosts expose fetch but no browser timers. In those

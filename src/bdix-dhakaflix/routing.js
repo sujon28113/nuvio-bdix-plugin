@@ -34,14 +34,15 @@ export function routeServers(mediaType, meta) {
       // Animation / Anime movie
       primaryIds = ["14", "9"];
       fallbackIds = ["7"];
-    } else if (lang === "en") {
-      // Hollywood / English movie
+    } else if (genres.includes(99)) {
+      // Documentaries have a dedicated collection on server 9.
+      primaryIds = ["9", "14"];
+      fallbackIds = ["7"];
+    } else if (lang === "bn") {
+      // Server 7 carries Bangla films. Order matters on blocking TV bridges.
+      primaryIds = ["7", "14"];
+    } else if (["en", "hi", "ta", "te", "ml", "kn"].includes(lang)) {
       primaryIds = ["14", "7"];
-      fallbackIds = []; // No need to query Server 9 for English blockbuster movies
-    } else if (["hi", "bn", "ta", "te", "ml", "kn"].includes(lang)) {
-      // Subcontinent / Hindi / South Indian / Bangla
-      primaryIds = ["14", "7"];
-      fallbackIds = [];
     } else if (["ja", "ko", "zh"].includes(lang)) {
       // Foreign language
       primaryIds = ["7", "14"];

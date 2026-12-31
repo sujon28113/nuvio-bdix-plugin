@@ -47,6 +47,29 @@ function getProvidersToBuild() {
     .map((d) => d.name);
 }
 
+// Episode paths repeat long encoded directories. Keep one copy of each
+// directory per TV shard and reconstruct only the episode being requested.
+function serializeShard(type, contents) {
+  const original = JSON.stringify(contents);
+  if (type !== "t") return original;
+
+  const directories = new Map();
+  for (const show of Object.values(contents)) {
+    for (const entries of Object.values(show)) {
+      for (const entry of entries) {
+        const path = entry[1];
+        const split = path.lastIndexOf("/") + 1;
+        if (!split) continue;
+        const directory = path.slice(0, split);
+        if (!directories.has(directory)) directories.set(directory, directories.size);
+        entry[1] = [directories.get(directory), path.slice(split)];
+      }
+    }
+  }
+  const compact = JSON.stringify({ ...contents, directories: Array.from(directories.keys()) });
+  return compact.length < original.length ? compact : original;
+}
+
 // Nuvio can start a fresh JS runtime for each lookup. Keep small shards in
 // the bundle as strings so only the requested shard needs JSON parsing.
 // Larger catalogs retain the existing remote lookup for overflow shards.
@@ -59,7 +82,7 @@ function buildCatalog() {
     const dir = path.join(indexDir, type);
     for (const file of fs.readdirSync(dir).sort()) {
       if (!/^[0-9]{2}\.json$/.test(file)) continue;
-      const data = JSON.stringify(JSON.parse(fs.readFileSync(path.join(dir, file), "utf8")));
+      const data = serializeShard(type, JSON.parse(fs.readFileSync(path.join(dir, file), "utf8")));
       const size = Buffer.byteLength(data);
       const key = type + "/" + file;
       if (size <= remaining) {
