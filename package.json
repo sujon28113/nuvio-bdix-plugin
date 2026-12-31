@@ -1,7 +1,7 @@
 {
   "name": "nuvio-provider-bdix-dhakaflix",
   "version": "1.2.0",
-  "description": "Native Nuvio media streaming provider for DhakaFlix BDIX servers ported from CloudStream",
+  "description": "DhakaFlix BDIX plugin for Nuvio TV and Nuvio Mobile. Find movies and TV episodes on supported BDIX networks in Bangladesh.",
   "main": "providers/bdix-dhakaflix.js",
   "scripts": {
     "build": "node build.js",
@@ -19,11 +19,26 @@
     "dhakaflix",
     "cloudstream",
     "streaming",
-    "plugin"
+    "plugin",
+    "nuvio-plugin",
+    "nuvio-provider",
+    "bangladesh",
+    "android-tv",
+    "movies",
+    "tv-series",
+    "javascript"
   ],
   "author": "Antigravity",
   "license": "GPL-3.0",
   "devDependencies": {
     "esbuild": "^0.28.2"
+  },
+  "homepage": "https://github.com/sujon28113/nuvio-bdix-plugin#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sujon28113/nuvio-bdix-plugin.git"
+  },
+  "bugs": {
+    "url": "https://github.com/sujon28113/nuvio-bdix-plugin/issues"
   }
 }
