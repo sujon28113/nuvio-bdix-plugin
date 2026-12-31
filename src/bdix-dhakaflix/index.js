@@ -23,7 +23,8 @@ import { USER_AGENT, DEBUG } from "./constants.js";
 import { lookupStaticIndex } from "./indexClient.js";
 import { getTmdbMetadata } from "./tmdb.js";
 import { BoundedCache } from "./cache.js";
-import { routeServers } from "./routing.js";
+import { Lookup, getLastTimings } from "./lookup.js";
+import { routeServers, collectionPath } from "./routing.js";
 import { parseMediaMetadata, formatStreamTitle, sortStreams } from "./parser.js";
 import {
   generateSearchQueries,
@@ -32,6 +33,8 @@ import {
   isVideoFile
 } from "./utils.js";
 import {
+  probeRecoveringHosts,
+  getServerSearchHref,
   searchServer,
   fetchDirectoryEntries,
   isTitleMatch,
@@ -52,6 +55,7 @@ import {
  * @returns {Promise<Array<object>>} Array of Nuvio stream objects
  */
 async function getStreams(tmdbId, mediaType = "movie", season = null, episode = null) {
+  const lookup = new Lookup();
   try {
     if (DEBUG) {
       console.log(
@@ -98,6 +102,7 @@ async function getStreams(tmdbId, mediaType = "movie", season = null, episode = 
             `[DhakaFlix] ⚡ Fast-path hit! Returning ${staticStreams.length} stream(s) instantly`
           );
         }
+        lookup.stats.indexed = true;
         return staticStreams;
       }
     } catch (indexErr) {
@@ -127,28 +132,43 @@ async function getStreams(tmdbId, mediaType = "movie", season = null, episode = 
     }
 
     // 4. Resolve TMDB ID to Title, Year, Language, and Genres (cached)
-    const meta = await getTmdbMetadata(tmdbId, type, apiKey);
+    lookup.startLive();
+    probeRecoveringHosts(type, lookup);
+    const start = Date.now();
+    const meta = await getTmdbMetadata(tmdbId, type, apiKey, lookup);
+    lookup.stats.tmdbMs = Date.now() - start;
+    if (lookup.closed()) return [];
     if (!meta || !meta.title) {
       console.error(`[DhakaFlix] Failed to resolve TMDB metadata for ${type} ${tmdbId}`);
       return [];
     }
 
     // Prefer the host that last supplied an episode for this series.
-    const searchQueries = generateSearchQueries(meta.title, meta.original_title);
+    const searchQueries = generateSearchQueries(meta.title, meta.original_title, type === "movie" ? meta.year : null);
+    if (!searchQueries.length) return [];
     const preferred = type === "tv" ? showHosts.get(String(tmdbId)) : null;
 
     const { primary, fallback } = routeServers(type, meta);
 
+    // A failed recovery probe deprioritizes a host, but cannot exclude it.
+    for (const server of primary.slice()) {
+      const probe = lookup.stats.probes[server.id];
+      if (primary.length > 1 && probe && (!probe.status || probe.status >= 500)) {
+        fallback.push(primary.splice(primary.indexOf(server), 1)[0]);
+      }
+    }
     if (preferred) {
       const group = primary.includes(preferred) ? primary : fallback;
       const index = group.indexOf(preferred);
       if (index >= 0) primary.unshift(group.splice(index, 1)[0]);
     }
     return await searchGroup(primary, fallback, searchQueries, type, meta,
-      targetSeason, targetEpisode, String(tmdbId));
+      targetSeason, targetEpisode, String(tmdbId), lookup);
   } catch (error) {
     console.error(`[DhakaFlix] Unexpected error in getStreams: ${error.message}`);
     return [];
+  } finally {
+    lookup.finish();
   }
 }
 
@@ -160,84 +180,139 @@ const EXTRA_RESULTS_MS = 250;
 const BACKUP_DELAY_MS = 450;
 const showHosts = new BoundedCache(24, 10 * 60 * 1000);
 
-async function searchGroup(primary, fallback, queries, type, meta, season, episode, id) {
+async function searchGroup(primary, fallback, queries, type, meta, season, episode, id, lookup) {
   const streams = new Map();
-  const canSchedule = typeof setTimeout === "function" && typeof clearTimeout === "function";
+  const { canSchedule } = lookup;
   let timer;
-  let finish;
-  let closed = false;
-  const isClosed = () => closed;
-  const grace = new Promise(resolve => { finish = resolve; });
+  let backupTimer;
 
   function collect(server, results) {
-    if (closed || !results.length) return;
+    if (lookup.closed() || !results.length) return;
     if (type === "tv" && !streams.size) showHosts.set(id, server);
     for (const stream of results) {
-      if (stream.url && !streams.has(stream.url)) streams.set(stream.url, stream);
+      if (stream.url && !streams.has(stream.url)) {
+        streams.set(stream.url, stream);
+        lookup.stats.servers[server.id].streams++;
+      }
     }
     if (streams.size && canSchedule && timer === undefined) {
-      timer = setTimeout(finish, EXTRA_RESULTS_MS);
+      timer = setTimeout(() => lookup.stop("grace"), EXTRA_RESULTS_MS);
     }
   }
 
-  async function search(server, query, seen) {
-    const items = await searchServer(server, query, meta.title, isClosed);
-    if (closed || !items.length) return;
+  async function search(server) {
+    const start = Date.now();
+    const root = server.id === "12" ? "/DHAKA-FLIX-12/TV-WEB-Series/" : "/" + server.serverName + "/";
+    const path = server.id === "12" ? getServerSearchHref(server, meta.title) : collectionPath(server, type, meta);
+    const stats = lookup.stats.servers[server.id] = {
+      requests: 0, cacheHits: 0, items: 0, streams: 0, narrowedPaths: Number(path !== root),
+      usedRootFallback: false, status: "pending"
+    };
+    const seen = new Set();
     const emit = results => collect(server, results);
-    const candidates = seen ? items.filter(item => {
-      if (!item || !item.href || seen.has(item.href)) return false;
-      seen.add(item.href);
-      return true;
-    }) : items;
-    if (type === "movie") {
-      await processMovieItems(server, candidates, meta, emit, canSchedule);
-    } else {
-      await processTvItems(server, candidates, meta, season, episode, emit, isClosed);
+
+    async function attempt(query, href) {
+      const items = await searchServer(server, query, href, lookup, stats);
+      if (lookup.closed() || !items.length) return;
+      const candidates = items.filter(item => {
+        if (!item || !item.href || seen.has(item.href)) return false;
+        seen.add(item.href);
+        return true;
+      });
+      stats.items += candidates.length;
+      if (type === "movie") {
+        await processMovieItems(server, candidates, meta, emit, lookup);
+      } else {
+        await processTvItems(server, candidates, meta, season, episode, emit, lookup);
+      }
+    }
+
+    try {
+      await attempt(queries[0], path);
+      // Adjacent years cover differing festival and theatrical release dates.
+      // Only spend the extra round after a quick miss on an async bridge.
+      if (canSchedule && !streams.size && !lookup.closed() && type === "movie" &&
+          /^(19|20)\d{2}$/.test(meta.year) && path.includes(meta.year)) {
+        if (stats.status === "pending" && Date.now() - start < BACKUP_DELAY_MS &&
+            lookup.deadline - Date.now() > 1000) {
+          stats.narrowedPaths += 2;
+          await Promise.all([-1, 1].map(offset =>
+            attempt(queries[0], path.replace(meta.year, String(Number(meta.year) + offset)))));
+        }
+      }
+      if (stats.status === "timeout") return;
+      // A nonempty search can still contain only unrelated titles or episodes.
+      if (!streams.size && !lookup.closed() && path !== root) {
+        stats.usedRootFallback = true;
+        await attempt(queries[0], root);
+        if (stats.status === "timeout") return;
+      }
+      if (!streams.size && !lookup.closed()) {
+        const alternatives = queries.slice(1);
+        if (canSchedule) {
+          await Promise.all(alternatives.map(query => attempt(query, root)));
+        } else {
+          for (const query of alternatives) {
+            if (streams.size || lookup.closed()) break;
+            await attempt(query, root);
+          }
+        }
+      }
+    } catch (error) {
+      stats.status = "error";
+      if (DEBUG) console.log(`[DhakaFlix] ${server.name}: ${error.message}`);
+    } finally {
+      stats.ms = Date.now() - start;
+      stats.cached = stats.requests === 0 && stats.cacheHits > 0;
+      if (stats.streams) stats.status = "ok";
+      else if (stats.status === "pending") stats.status = lookup.done ? "cancelled" : "empty";
     }
   }
 
   async function run(servers) {
-    const tasks = [];
+    if (canSchedule) return Promise.all(servers.map(search));
     for (const server of servers) {
-      const seen = queries.length > 1 ? new Set() : null;
-      for (const query of queries) {
-        const task = search(server, query, seen).catch(error => {
-          if (DEBUG) console.log(`[DhakaFlix] ${server.name}: ${error.message}`);
-        });
-        if (canSchedule) {
-          tasks.push(task);
-        } else {
-          await task;
-          if (streams.size) return;
-        }
-      }
+      if (streams.size || lookup.closed()) break;
+      await search(server);
     }
-    await Promise.all(tasks);
   }
 
-  let backupTimer;
   try {
     const main = run(primary);
     if (fallback.length && canSchedule) {
       const delay = new Promise(resolve => {
         backupTimer = setTimeout(resolve, BACKUP_DELAY_MS);
       });
-      await Promise.race([main, delay, grace]);
+      await Promise.race([main, delay, lookup.stopped]);
     } else if (!canSchedule) {
       await main;
     }
     const pending = [main];
-    if (!streams.size && fallback.length) pending.push(run(fallback));
-    await Promise.race([Promise.all(pending), grace]);
+    if (!streams.size && fallback.length && !lookup.closed()) pending.push(run(fallback));
+    await Promise.all(pending);
     return sortStreams(Array.from(streams.values()));
   } finally {
-    closed = true;
     if (timer !== undefined) clearTimeout(timer);
     if (backupTimer !== undefined) clearTimeout(backupTimer);
   }
 }
 
-async function processMovieItems(server, items, meta, collect, canSchedule) {
+// Older TV bridges can lack Promise.allSettled. One failed folder should
+// never discard a playable stream found by its sibling.
+function visitFolders(folders, visit) {
+  return Promise.all(folders.map(folder => visit(folder).catch(error => {
+    if (DEBUG) console.log(`[DhakaFlix] Folder error: ${error.message}`);
+  })));
+}
+
+function matchesTitle(name, meta, type) {
+  const year = type === "movie" ? meta.year : null;
+  return isTitleMatch(name, meta.title, year, type) ||
+    (meta.original_title && meta.original_title !== meta.title &&
+     isTitleMatch(name, meta.original_title, year, type));
+}
+
+async function processMovieItems(server, items, meta, collect, lookup) {
   const streams = [];
   const candidateFolders = [];
 
@@ -247,7 +322,7 @@ async function processMovieItems(server, items, meta, collect, canSchedule) {
 
     // Case A: Direct video file returned by h5ai search
     if (isVideoFile(item.href)) {
-      if (isTitleMatch(rawName, meta.title, meta.year, "movie")) {
+      if (matchesTitle(rawName, meta, "movie")) {
         addStreamResult(server, streams, rawName, item.href, item.size);
       }
       continue;
@@ -255,7 +330,7 @@ async function processMovieItems(server, items, meta, collect, canSchedule) {
 
     // Case B: Directory returned by search
     const isFolder = item.size == null || item.href.endsWith("/");
-    if (isFolder && isTitleMatch(rawName, meta.title, meta.year, "movie")) {
+    if (isFolder && matchesTitle(rawName, meta, "movie")) {
       candidateFolders.push({
         href: item.href,
         name: rawName,
@@ -266,7 +341,7 @@ async function processMovieItems(server, items, meta, collect, canSchedule) {
 
   if (streams.length) {
     collect(streams);
-    if (!canSchedule) return;
+    return;
   }
 
   // Rank candidate folders and only crawl top 3 to prevent over-fetching
@@ -274,8 +349,8 @@ async function processMovieItems(server, items, meta, collect, canSchedule) {
     .sort((a, b) => b.score - a.score)
     .slice(0, 3);
 
-  await Promise.allSettled(topFolders.map(async folder => {
-    const { files } = await fetchDirectoryEntries(server, folder.href);
+  await visitFolders(topFolders, async folder => {
+    const { files } = await fetchDirectoryEntries(server, folder.href, lookup);
     const matches = [];
     for (const file of files) {
       if (isVideoFile(file.href)) {
@@ -283,7 +358,7 @@ async function processMovieItems(server, items, meta, collect, canSchedule) {
       }
     }
     collect(matches);
-  }));
+  });
 }
 
 // A season directory may be named simply "Season 2". Check its parent
@@ -293,14 +368,15 @@ function parentPath(href) {
   return href.slice(0, href.lastIndexOf("/", end - 1) + 1);
 }
 
-async function processTvItems(server, items, meta, targetSeason, targetEpisode, collect, closed) {
+async function processTvItems(server, items, meta, targetSeason, targetEpisode, collect, lookup) {
   const streams = [];
   const matchingSeasonFolders = [];
   const candidateShowFolders = [];
-  const matchesShow = name => isTitleMatch(name, meta.title, null, "tv");
+  const matchesShow = name => matchesTitle(name, meta, "tv");
   // Adjacent files usually share the same encoded season path.
   let lastParent;
   let verifiedParent;
+  let showParent;
 
   for (const item of items) {
     if (!item || !item.href) continue;
@@ -313,10 +389,11 @@ async function processTvItems(server, items, meta, targetSeason, targetEpisode, 
         lastParent = parent;
         const folder = nameFromUrl(parent);
         const inSeason = matchesSeasonFolder(folder, targetSeason);
-        verifiedParent = inSeason && (matchesShow(folder) || matchesShow(nameFromUrl(parentPath(parent))));
+        showParent = matchesShow(folder) && (!hasSeasonNumber(folder) || inSeason);
+        verifiedParent = inSeason && (showParent || matchesShow(nameFromUrl(parentPath(parent))));
       }
       if (!matchesEpisodeFile(rawName, targetSeason, targetEpisode, verifiedParent)) continue;
-      if (verifiedParent || matchesShow(rawName)) {
+      if (verifiedParent || showParent || matchesShow(rawName)) {
         addStreamResult(server, streams, rawName, item.href, item.size);
       }
       continue;
@@ -346,9 +423,10 @@ async function processTvItems(server, items, meta, targetSeason, targetEpisode, 
     ? matchingSeasonFolders
     : candidateShowFolders.sort((a, b) => b.score - a.score);
 
-  await Promise.allSettled(folders.slice(0, 2).map(async folder => {
-    let listing = await fetchDirectoryEntries(server, folder.href);
-    if (closed()) return;
+  if (folders.length) lookup.extendForSeries();
+  await visitFolders(folders.slice(0, 2), async folder => {
+    let listing = await fetchDirectoryEntries(server, folder.href, lookup);
+    if (lookup.closed()) return;
     let inSeason = direct;
     if (!direct && listing.folders.length) {
       let season = listing.folders.find(f => matchesSeasonFolder(f.name, targetSeason));
@@ -358,14 +436,14 @@ async function processTvItems(server, items, meta, targetSeason, targetEpisode, 
         )[targetSeason - 1];
       }
       if (!season) return;
-      listing = await fetchDirectoryEntries(server, season.href);
+      listing = await fetchDirectoryEntries(server, season.href, lookup);
       inSeason = true;
     }
-    if (closed()) return;
+    if (lookup.closed()) return;
     const matches = [];
     matchAndAddEpisode(server, matches, listing.files, targetSeason, targetEpisode, inSeason);
     collect(matches);
-  }));
+  });
 }
 
 /**
@@ -409,6 +487,7 @@ function addStreamResult(server, streams, fileName, fileHref, sizeInput = null) 
 
   const streamObj = {
     name: "DhakaFlix",
+    provider: server.name,
     title: formatStreamTitle(meta, server.name),
     url: directUrl,
     quality: meta.resolution,
@@ -432,4 +511,4 @@ function addStreamResult(server, streams, fileName, fileHref, sizeInput = null) 
   streams.push(streamObj);
 }
 
-module.exports = { getStreams };
+module.exports = { getStreams, getLastTimings };

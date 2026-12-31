@@ -28,8 +28,8 @@ var define_BDIX_CATALOG_default = { hosts: ["http://172.16.50.14", "http://172.1
 // src/bdix-dhakaflix/constants.js
 var DEBUG = false;
 var USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
-var REQUEST_TIMEOUT_MS = 3e3;
-var TMDB_TIMEOUT_MS = 4e3;
+var REQUEST_TIMEOUT_MS = 2500;
+var TMDB_TIMEOUT_MS = 2500;
 var SERVERS = [
   {
     id: "14",
@@ -134,10 +134,10 @@ function cleanFileName(fileName) {
   name = name.replace(/[._]/g, " ").replace(/\s+/g, " ").trim();
   return name;
 }
-function generateSearchQueries(title, originalTitle) {
+function generateSearchQueries(title, originalTitle, year) {
   const queries = /* @__PURE__ */ new Set();
   if (!title) return [];
-  const cleaned = cleanTitle(title);
+  const cleaned = cleanTitle(title).replace(/[\\/:*?"<>|]+/g, " ").replace(/\s+/g, " ").trim();
   if (cleaned) queries.add(cleaned);
   if (title.includes(":")) {
     const parts = title.split(":");
@@ -155,46 +155,64 @@ function generateSearchQueries(title, originalTitle) {
       queries.add(cleanOrig);
     }
   }
-  return Array.from(queries);
+  const stripped = cleaned.replace(/&/g, " and ").replace(/[.,!?'’()\[\]_-]+/g, " ").replace(/\s+/g, " ").trim();
+  if (stripped) queries.add(stripped);
+  if (queries.size === 1 && year && !cleaned.includes(year)) queries.add(cleaned + " " + year);
+  return Array.from(queries).filter(Boolean);
 }
 var pending = /* @__PURE__ */ new Map();
 function fetchData(_0) {
-  return __async(this, arguments, function* (url, options = {}, timeoutMs = REQUEST_TIMEOUT_MS, format = "json") {
+  return __async(this, arguments, function* (url, options = {}, timeoutMs = REQUEST_TIMEOUT_MS, format = "json", lookup) {
+    if (lookup && lookup.closed(true)) return null;
     const key = JSON.stringify([url, options.method, options.body, format, timeoutMs]);
-    if (pending.has(key)) return pending.get(key);
-    const request = readBody(url, options, timeoutMs, format);
-    pending.set(key, request);
+    let job = pending.get(key);
+    if (!job) {
+      job = { users: 0 };
+      job.body = readBody(job, url, options, timeoutMs, format);
+      pending.set(key, job);
+    }
+    job.users++;
     try {
-      return yield request;
+      return yield lookup ? Promise.race([job.body, lookup.stopped]) : job.body;
     } finally {
-      pending.delete(key);
+      if (--job.users === 0) {
+        pending.delete(key);
+        if (job.cancel) job.cancel();
+      }
     }
   });
 }
-function readBody(url, options, timeoutMs, format) {
+function readBody(job, url, options, timeoutMs, format) {
   return __async(this, null, function* () {
     const headers = Object.assign({ "User-Agent": USER_AGENT, Accept: "*/*" }, options.headers);
     const controller = typeof AbortController === "function" ? new AbortController() : null;
     const init = Object.assign({}, options, { headers });
     if (controller) init.signal = controller.signal;
     const request = fetch(url, init).then((response) => {
+      if (format === "status") return response.status;
       if (response.status === 0 || response.status === 429 || response.status >= 500) {
         throw new Error("Provider unavailable: " + response.status);
       }
       return response.ok ? response[format]() : null;
     });
-    if (typeof setTimeout !== "function" || typeof clearTimeout !== "function") return request;
     let timer;
-    const timeout = new Promise((_, reject) => {
-      timer = setTimeout(() => {
-        reject(new Error("Provider request timed out"));
+    const interrupt = new Promise((resolve, reject) => {
+      job.cancel = () => {
+        resolve(null);
         if (controller) controller.abort();
-      }, timeoutMs);
+      };
+      if (typeof setTimeout === "function" && typeof clearTimeout === "function") {
+        timer = setTimeout(() => {
+          reject(new Error("Provider request timed out"));
+          if (controller) controller.abort();
+        }, timeoutMs);
+      }
     });
     try {
-      return yield Promise.race([request, timeout]);
+      return yield Promise.race([request, interrupt]);
     } finally {
-      clearTimeout(timer);
+      job.cancel = null;
+      if (timer !== void 0) clearTimeout(timer);
     }
   });
 }
@@ -649,6 +667,7 @@ function lookupStaticIndex(tmdbId, mediaType = "movie", season = null, episode =
         }
         const streamObj = {
           name: "DhakaFlix \u26A1",
+          provider: serverName,
           title: formatStreamTitle(meta2, serverName),
           url: directUrl,
           quality: meta2.resolution,
@@ -681,20 +700,22 @@ function lookupStaticIndex(tmdbId, mediaType = "movie", season = null, episode =
 }
 
 // src/bdix-dhakaflix/tmdb.js
-function getTmdbMetadata(tmdbId, mediaType, apiKey) {
+var metadata = new BoundedCache(50, 24 * 60 * 60 * 1e3);
+function getTmdbMetadata(tmdbId, mediaType, apiKey, lookup) {
   return __async(this, null, function* () {
     if (!tmdbId || !apiKey) {
       return null;
     }
     const type = mediaType === "tv" || mediaType === "series" ? "tv" : "movie";
     const cacheKey = `tmdb_${type}_${tmdbId}`;
-    const cached = memoryCache.get(cacheKey);
+    const cached = metadata.get(cacheKey);
     if (cached) {
+      if (lookup) lookup.stats.tmdbCached = true;
       return cached;
     }
     const url = `https://api.themoviedb.org/3/${type}/${tmdbId}?api_key=${apiKey}`;
     try {
-      const data = yield fetchData(url, { method: "GET" }, TMDB_TIMEOUT_MS);
+      const data = yield fetchData(url, { method: "GET" }, TMDB_TIMEOUT_MS, "json", lookup);
       if (!data) return null;
       const genreIds = Array.isArray(data.genres) ? data.genres.map((g) => g.id).filter(Boolean) : Array.isArray(data.genre_ids) ? data.genre_ids : [];
       let result = null;
@@ -718,7 +739,7 @@ function getTmdbMetadata(tmdbId, mediaType, apiKey) {
         };
       }
       if (result && result.title) {
-        memoryCache.set(cacheKey, result);
+        metadata.set(cacheKey, result);
       }
       return result;
     } catch (error) {
@@ -727,6 +748,70 @@ function getTmdbMetadata(tmdbId, mediaType, apiKey) {
     }
   });
 }
+
+// src/bdix-dhakaflix/lookup.js
+var LIVE_MS = 2800;
+var DIRECTORY_MS = 1800;
+var lastTimings = null;
+function getLastTimings() {
+  return lastTimings;
+}
+var Lookup = class {
+  constructor() {
+    this.started = Date.now();
+    this.canSchedule = typeof setTimeout === "function" && typeof clearTimeout === "function";
+    this.stopped = new Promise((resolve) => {
+      this.resolveStop = resolve;
+    });
+    this.stats = {
+      indexed: false,
+      tmdbMs: 0,
+      tmdbCached: false,
+      probes: {},
+      servers: {},
+      parseMs: 0,
+      totalMs: 0,
+      earlyFinish: false,
+      deadlineHit: false,
+      extended: false
+    };
+  }
+  startLive() {
+    this.deadline = Date.now() + LIVE_MS;
+    this.arm();
+  }
+  arm() {
+    if (!this.canSchedule) return;
+    if (this.timer !== void 0) clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.stop("deadline"), Math.max(0, this.deadline - Date.now()));
+  }
+  // Allow one extension for a matching show or season that needs another GET.
+  extendForSeries() {
+    if (this.stats.extended || this.closed()) return;
+    this.stats.extended = true;
+    this.deadline += DIRECTORY_MS;
+    this.arm();
+  }
+  closed(startingRequest = false) {
+    if (!this.done && (this.canSchedule || startingRequest) && Date.now() >= this.deadline) {
+      this.stop("deadline");
+    }
+    return !!this.done;
+  }
+  stop(reason) {
+    if (this.done) return;
+    this.done = true;
+    if (this.timer !== void 0) clearTimeout(this.timer);
+    this.stats.deadlineHit = reason === "deadline";
+    this.stats.earlyFinish = reason === "grace";
+    this.resolveStop(null);
+  }
+  finish() {
+    this.stop();
+    this.stats.totalMs = Date.now() - this.started;
+    lastTimings = JSON.parse(JSON.stringify(this.stats));
+  }
+};
 
 // src/bdix-dhakaflix/routing.js
 function routeServers(mediaType, meta) {
@@ -766,9 +851,44 @@ function routeServers(mediaType, meta) {
       fallbackIds = ["14", "9"];
     }
   }
+  if (mediaType === "movie" && meta.year && !primaryIds.includes("9") && !fallbackIds.includes("9")) {
+    fallbackIds.push("9");
+  }
   const primary = primaryIds.map((id) => allMatchingType.find((s) => s.id === id)).filter(Boolean);
   const fallback = fallbackIds.map((id) => allMatchingType.find((s) => s.id === id)).filter(Boolean);
   return { primary, fallback };
+}
+function collectionPath(server, type, meta) {
+  const lang = meta.original_language;
+  const year = /^\d{4}$/.test(meta.year) ? meta.year : null;
+  const root = "/" + server.serverName + "/";
+  const genres = meta.genre_ids || [];
+  if (type === "tv") {
+    if (lang === "ko" && (server.id === "14" || server.id === "9")) {
+      return root + "KOREAN TV & WEB Series/";
+    }
+    if (server.id === "9" && (lang === "ja" || genres.includes(16))) {
+      return root + "Anime & Cartoon TV Series/";
+    }
+    if (server.id === "9" && genres.includes(99)) return root + "Documentary/";
+    return root;
+  }
+  if (server.id === "14") {
+    if (genres.includes(16)) return root + "Animation Movies (1080p)/";
+    if (year && lang === "en") return root + "English Movies (1080p)/(" + year + ") 1080p/";
+    if (year && lang === "hi") return root + "Hindi Movies/(" + year + ")/";
+    if (year && ["ta", "te", "ml", "kn"].includes(lang)) {
+      return root + "SOUTH INDIAN MOVIES/South Movies/" + year + "/";
+    }
+  }
+  if (server.id === "7") {
+    if (year && lang === "bn") return root + "Kolkata Bangla Movies/(" + year + ")/";
+    if (year && lang === "en") return root + "English Movies/(" + year + ")/";
+    const folders = { ko: "Korean Language", ja: "Japanese Language", zh: "Chinese Language", ur: "Pakistani Movie" };
+    if (folders[lang]) return root + "Foreign Language Movies/" + folders[lang] + "/";
+  }
+  if (server.id === "9" && genres.includes(99)) return root + "Documentary/";
+  return root;
 }
 
 // src/bdix-dhakaflix/circuitBreaker.js
@@ -787,6 +907,19 @@ function markHostDead(hostUrl) {
 }
 function markHostAlive(hostUrl) {
   failures.delete(hostUrl);
+}
+function needsProbe(hostUrl) {
+  const state = failures.get(hostUrl);
+  return !!state && !isHostDead(hostUrl) && Date.now() >= (state.nextProbe || 0);
+}
+function recordProbe(hostUrl, status) {
+  const state = failures.get(hostUrl);
+  if (!state || isHostDead(hostUrl)) return;
+  if (status >= 200 && status < 400) {
+    markHostAlive(hostUrl);
+  } else {
+    state.nextProbe = Date.now() + 6e4;
+  }
 }
 
 // src/bdix-dhakaflix/h5ai.js
@@ -813,7 +946,24 @@ function getServerSearchHref(server, title) {
   }
   return `/${server.serverName}/`;
 }
-function executeSearchRequest(server, href, query) {
+function probeRecoveringHosts(type, lookup) {
+  if (!lookup.canSchedule) return;
+  for (const server of SERVERS) {
+    if (!server.mediaTypes.includes(type) || !needsProbe(server.mainUrl)) continue;
+    const started = Date.now();
+    const url = server.mainUrl + "/" + server.serverName + "/";
+    fetchData(url, { method: "HEAD" }, 1200, "status", lookup).catch(() => 0).then((status) => {
+      if (lookup.closed()) return;
+      recordProbe(server.mainUrl, status);
+      lookup.stats.probes[server.id] = {
+        ms: Date.now() - started,
+        ok: status >= 200 && status < 400,
+        status
+      };
+    });
+  }
+}
+function executeSearchRequest(server, href, query, lookup, stats) {
   return __async(this, null, function* () {
     const searchUrl = `${server.mainUrl}/${server.serverName}/`;
     const bodyPayload = JSON.stringify({
@@ -836,46 +986,50 @@ function executeSearchRequest(server, href, query) {
           },
           body: bodyPayload
         },
-        REQUEST_TIMEOUT_MS
+        REQUEST_TIMEOUT_MS,
+        "json",
+        lookup
       );
       if (!data || !Array.isArray(data.search)) return null;
       markHostAlive(server.mainUrl);
       return data.search;
     } catch (error) {
-      markHostDead(server.mainUrl);
+      if (isTimeout(error)) stats.status = "timeout";
+      else if (!lookup.closed()) markHostDead(server.mainUrl);
       return null;
     }
   });
 }
-function searchServer(server, query, targetTitle = "", closed = () => false) {
+function isTimeout(error) {
+  return /timeout|timed out|aborted/i.test(error.message || String(error));
+}
+function searchServer(server, query, searchHref, lookup, stats) {
   return __async(this, null, function* () {
-    if (!server || !query || isHostDead(server.mainUrl)) return [];
-    const searchHref = getServerSearchHref(server, targetTitle || query);
+    if (!query || lookup.closed()) return [];
     const cacheKey = `search_${server.id}_${searchHref}_${query.toLowerCase().trim()}`;
     const cached = memoryCache.get(cacheKey);
     if (cached) {
-      if (DEBUG) console.log(`[DhakaFlix] Cache hit for search: ${cacheKey}`);
+      stats.cacheHits++;
       return cached;
     }
-    let results = yield executeSearchRequest(server, searchHref, query);
-    if (closed()) return [];
-    const validPartition = results !== null;
-    if ((!results || results.length === 0) && !isHostDead(server.mainUrl) && server.id === "12" && searchHref !== `/DHAKA-FLIX-12/TV-WEB-Series/`) {
-      results = yield executeSearchRequest(
-        server,
-        `/DHAKA-FLIX-12/TV-WEB-Series/`,
-        query
-      );
+    if (isHostDead(server.mainUrl)) {
+      stats.status = "cooldown";
+      return [];
     }
-    if (results && results.length && results.length <= 500) {
-      memoryCache.set(cacheKey, results);
-    } else if (validPartition && results && !results.length) {
-      memoryCache.set(cacheKey, results, 3e4);
+    stats.requests++;
+    const results = yield executeSearchRequest(server, searchHref, query, lookup, stats);
+    if (lookup.closed()) return [];
+    if (!results) {
+      if (stats.status !== "timeout") stats.status = "error";
+      return [];
     }
-    return results || [];
+    if (results.length <= 500) {
+      memoryCache.set(cacheKey, results, results.length ? 5 * 60 * 1e3 : 3e4);
+    }
+    return results;
   });
 }
-function fetchDirectoryEntries(server, folderHref) {
+function fetchDirectoryEntries(server, folderHref, lookup) {
   return __async(this, null, function* () {
     if (!server || !folderHref || isHostDead(server.mainUrl)) return { folders: [], files: [] };
     const targetUrl = normalizeStreamUrl(server.mainUrl, folderHref);
@@ -893,18 +1047,21 @@ function fetchDirectoryEntries(server, folderHref) {
           }
         },
         REQUEST_TIMEOUT_MS,
-        "text"
+        "text",
+        lookup
       );
       if (html == null) {
         return { folders: [], files: [] };
       }
+      const start = Date.now();
       const result = parseDirectoryHtml(html, folderHref);
+      if (lookup) lookup.stats.parseMs += Date.now() - start;
       markHostAlive(server.mainUrl);
       const count = result.files.length + result.folders.length;
       if (count && count <= 500) memoryCache.set(cacheKey, result);
       return result;
     } catch (error) {
-      markHostDead(server.mainUrl);
+      if (!isTimeout(error) && (!lookup || !lookup.closed())) markHostDead(server.mainUrl);
       return { folders: [], files: [] };
     }
   });
@@ -1022,6 +1179,8 @@ var KNOWN_MEDIA_TAGS = /* @__PURE__ */ new Set([
   "ddp5",
   "atmos",
   "sub",
+  "korean",
+  "japanese",
   "esub",
   "dub",
   "dubbed",
@@ -1061,9 +1220,12 @@ var STOP_WORDS = /* @__PURE__ */ new Set(["the", "a", "an", "of", "and", "in", "
 function isTitleMatch(candidateName, targetTitle, targetYear, mediaType = "movie") {
   if (!candidateName || !targetTitle) return false;
   if (mediaType === "movie" && (FULL_EPISODE.test(candidateName) || CROSS_EPISODE.test(candidateName))) return false;
-  let cleanCand = candidateName.replace(/-[a-zA-Z0-9]+(\.[a-zA-Z0-9]+)?$/, "");
-  const candTokens = cleanCand.toLowerCase().replace(/[^a-z0-9]/g, " ").split(/\s+/).filter(Boolean);
-  const targetTokens = targetTitle.toLowerCase().replace(/[^a-z0-9]/g, " ").split(/\s+/).filter(Boolean);
+  const cleanCand = candidateName.replace(/^\d{1,3}\.\s+/, "").replace(/-[a-zA-Z0-9]+(\.[a-zA-Z0-9]+)?$/, "");
+  let candTokens = cleanCand.toLowerCase().replace(/[^a-z0-9\u0900-\u0dff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/g, " ").split(/\s+/).filter(Boolean);
+  const targetTokens = targetTitle.toLowerCase().replace(/[^a-z0-9\u0900-\u0dff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/g, " ").split(/\s+/).filter(Boolean);
+  if (!targetTokens.length) return false;
+  const boundary = candTokens.findIndex((token, i) => i > 0 && /^(?:19\d{2}|20\d{2}|s\d+e\d+|\d+x\d+|2160p|1080p|720p|480p|4k|bluray|webdl|webrip)$/.test(token) && !targetTokens.includes(token));
+  if (boundary > 0) candTokens = candTokens.slice(0, boundary);
   const sigTarget = targetTokens.filter((t) => !STOP_WORDS.has(t));
   const reqTarget = sigTarget.length > 0 ? sigTarget : targetTokens;
   for (const token of reqTarget) {
@@ -1091,7 +1253,7 @@ function isTitleMatch(candidateName, targetTitle, targetYear, mediaType = "movie
     if (/^s\d+(e\d+)?$/i.test(t)) return false;
     if (/^e\d+$/i.test(t)) return false;
     if (/^\d+x\d+$/i.test(t)) return false;
-    if (/^\d{1,2}$/.test(t)) return false;
+    if (/^\d{1,2}$/.test(t) && (mediaType === "tv" || candTokens[0] === t)) return false;
     return true;
   });
   return foreignTokens.length === 0;
@@ -1102,7 +1264,8 @@ function scoreMatch(candidateName, targetTitle, targetYear) {
   const lowerTitle = targetTitle.toLowerCase();
   if (lowerName.includes(lowerTitle)) score += 50;
   if (targetYear && lowerName.includes(targetYear)) score += 30;
-  if (lowerName.includes("1080p")) score += 10;
+  if (lowerName.includes("2160p") || lowerName.includes("4k")) score += 15;
+  else if (lowerName.includes("1080p")) score += 10;
   if (lowerName.includes("bluray")) score += 5;
   if (lowerName.includes("hevc") || lowerName.includes("x265")) score += 5;
   return score;
@@ -1138,6 +1301,7 @@ var TMDB_API_KEY = "e80ea2a38c45dc7aaccf08b1babcd3a7";
 var FALLBACK_TMDB_KEY = "e6333b32409e02a4a6eba6fb7ff866bb";
 function getStreams(tmdbId, mediaType = "movie", season = null, episode = null) {
   return __async(this, null, function* () {
+    const lookup = new Lookup();
     try {
       if (DEBUG) {
         console.log(
@@ -1174,6 +1338,7 @@ function getStreams(tmdbId, mediaType = "movie", season = null, episode = null) 
               `[DhakaFlix] \u26A1 Fast-path hit! Returning ${staticStreams.length} stream(s) instantly`
             );
           }
+          lookup.stats.indexed = true;
           return staticStreams;
         }
       } catch (indexErr) {
@@ -1195,14 +1360,26 @@ function getStreams(tmdbId, mediaType = "movie", season = null, episode = null) 
           return [];
         }
       }
-      const meta = yield getTmdbMetadata(tmdbId, type, apiKey);
+      lookup.startLive();
+      probeRecoveringHosts(type, lookup);
+      const start = Date.now();
+      const meta = yield getTmdbMetadata(tmdbId, type, apiKey, lookup);
+      lookup.stats.tmdbMs = Date.now() - start;
+      if (lookup.closed()) return [];
       if (!meta || !meta.title) {
         console.error(`[DhakaFlix] Failed to resolve TMDB metadata for ${type} ${tmdbId}`);
         return [];
       }
-      const searchQueries = generateSearchQueries(meta.title, meta.original_title);
+      const searchQueries = generateSearchQueries(meta.title, meta.original_title, type === "movie" ? meta.year : null);
+      if (!searchQueries.length) return [];
       const preferred = type === "tv" ? showHosts.get(String(tmdbId)) : null;
       const { primary, fallback } = routeServers(type, meta);
+      for (const server of primary.slice()) {
+        const probe = lookup.stats.probes[server.id];
+        if (primary.length > 1 && probe && (!probe.status || probe.status >= 500)) {
+          fallback.push(primary.splice(primary.indexOf(server), 1)[0]);
+        }
+      }
       if (preferred) {
         const group = primary.includes(preferred) ? primary : fallback;
         const index = group.indexOf(preferred);
@@ -1216,98 +1393,147 @@ function getStreams(tmdbId, mediaType = "movie", season = null, episode = null) 
         meta,
         targetSeason,
         targetEpisode,
-        String(tmdbId)
+        String(tmdbId),
+        lookup
       );
     } catch (error) {
       console.error(`[DhakaFlix] Unexpected error in getStreams: ${error.message}`);
       return [];
+    } finally {
+      lookup.finish();
     }
   });
 }
 var EXTRA_RESULTS_MS = 250;
 var BACKUP_DELAY_MS = 450;
 var showHosts = new BoundedCache(24, 10 * 60 * 1e3);
-function searchGroup(primary, fallback, queries, type, meta, season, episode, id) {
+function searchGroup(primary, fallback, queries, type, meta, season, episode, id, lookup) {
   return __async(this, null, function* () {
     const streams = /* @__PURE__ */ new Map();
-    const canSchedule = typeof setTimeout === "function" && typeof clearTimeout === "function";
+    const { canSchedule } = lookup;
     let timer;
-    let finish;
-    let closed = false;
-    const isClosed = () => closed;
-    const grace = new Promise((resolve) => {
-      finish = resolve;
-    });
+    let backupTimer;
     function collect(server, results) {
-      if (closed || !results.length) return;
+      if (lookup.closed() || !results.length) return;
       if (type === "tv" && !streams.size) showHosts.set(id, server);
       for (const stream of results) {
-        if (stream.url && !streams.has(stream.url)) streams.set(stream.url, stream);
+        if (stream.url && !streams.has(stream.url)) {
+          streams.set(stream.url, stream);
+          lookup.stats.servers[server.id].streams++;
+        }
       }
       if (streams.size && canSchedule && timer === void 0) {
-        timer = setTimeout(finish, EXTRA_RESULTS_MS);
+        timer = setTimeout(() => lookup.stop("grace"), EXTRA_RESULTS_MS);
       }
     }
-    function search(server, query, seen) {
+    function search(server) {
       return __async(this, null, function* () {
-        const items = yield searchServer(server, query, meta.title, isClosed);
-        if (closed || !items.length) return;
+        const start = Date.now();
+        const root = server.id === "12" ? "/DHAKA-FLIX-12/TV-WEB-Series/" : "/" + server.serverName + "/";
+        const path = server.id === "12" ? getServerSearchHref(server, meta.title) : collectionPath(server, type, meta);
+        const stats = lookup.stats.servers[server.id] = {
+          requests: 0,
+          cacheHits: 0,
+          items: 0,
+          streams: 0,
+          narrowedPaths: Number(path !== root),
+          usedRootFallback: false,
+          status: "pending"
+        };
+        const seen = /* @__PURE__ */ new Set();
         const emit = (results) => collect(server, results);
-        const candidates = seen ? items.filter((item) => {
-          if (!item || !item.href || seen.has(item.href)) return false;
-          seen.add(item.href);
-          return true;
-        }) : items;
-        if (type === "movie") {
-          yield processMovieItems(server, candidates, meta, emit, canSchedule);
-        } else {
-          yield processTvItems(server, candidates, meta, season, episode, emit, isClosed);
+        function attempt(query, href) {
+          return __async(this, null, function* () {
+            const items = yield searchServer(server, query, href, lookup, stats);
+            if (lookup.closed() || !items.length) return;
+            const candidates = items.filter((item) => {
+              if (!item || !item.href || seen.has(item.href)) return false;
+              seen.add(item.href);
+              return true;
+            });
+            stats.items += candidates.length;
+            if (type === "movie") {
+              yield processMovieItems(server, candidates, meta, emit, lookup);
+            } else {
+              yield processTvItems(server, candidates, meta, season, episode, emit, lookup);
+            }
+          });
+        }
+        try {
+          yield attempt(queries[0], path);
+          if (canSchedule && !streams.size && !lookup.closed() && type === "movie" && /^(19|20)\d{2}$/.test(meta.year) && path.includes(meta.year)) {
+            if (stats.status === "pending" && Date.now() - start < BACKUP_DELAY_MS && lookup.deadline - Date.now() > 1e3) {
+              stats.narrowedPaths += 2;
+              yield Promise.all([-1, 1].map((offset) => attempt(queries[0], path.replace(meta.year, String(Number(meta.year) + offset)))));
+            }
+          }
+          if (stats.status === "timeout") return;
+          if (!streams.size && !lookup.closed() && path !== root) {
+            stats.usedRootFallback = true;
+            yield attempt(queries[0], root);
+            if (stats.status === "timeout") return;
+          }
+          if (!streams.size && !lookup.closed()) {
+            const alternatives = queries.slice(1);
+            if (canSchedule) {
+              yield Promise.all(alternatives.map((query) => attempt(query, root)));
+            } else {
+              for (const query of alternatives) {
+                if (streams.size || lookup.closed()) break;
+                yield attempt(query, root);
+              }
+            }
+          }
+        } catch (error) {
+          stats.status = "error";
+          if (DEBUG) console.log(`[DhakaFlix] ${server.name}: ${error.message}`);
+        } finally {
+          stats.ms = Date.now() - start;
+          stats.cached = stats.requests === 0 && stats.cacheHits > 0;
+          if (stats.streams) stats.status = "ok";
+          else if (stats.status === "pending") stats.status = lookup.done ? "cancelled" : "empty";
         }
       });
     }
     function run(servers) {
       return __async(this, null, function* () {
-        const tasks = [];
+        if (canSchedule) return Promise.all(servers.map(search));
         for (const server of servers) {
-          const seen = queries.length > 1 ? /* @__PURE__ */ new Set() : null;
-          for (const query of queries) {
-            const task = search(server, query, seen).catch((error) => {
-              if (DEBUG) console.log(`[DhakaFlix] ${server.name}: ${error.message}`);
-            });
-            if (canSchedule) {
-              tasks.push(task);
-            } else {
-              yield task;
-              if (streams.size) return;
-            }
-          }
+          if (streams.size || lookup.closed()) break;
+          yield search(server);
         }
-        yield Promise.all(tasks);
       });
     }
-    let backupTimer;
     try {
       const main = run(primary);
       if (fallback.length && canSchedule) {
         const delay = new Promise((resolve) => {
           backupTimer = setTimeout(resolve, BACKUP_DELAY_MS);
         });
-        yield Promise.race([main, delay, grace]);
+        yield Promise.race([main, delay, lookup.stopped]);
       } else if (!canSchedule) {
         yield main;
       }
       const pending2 = [main];
-      if (!streams.size && fallback.length) pending2.push(run(fallback));
-      yield Promise.race([Promise.all(pending2), grace]);
+      if (!streams.size && fallback.length && !lookup.closed()) pending2.push(run(fallback));
+      yield Promise.all(pending2);
       return sortStreams(Array.from(streams.values()));
     } finally {
-      closed = true;
       if (timer !== void 0) clearTimeout(timer);
       if (backupTimer !== void 0) clearTimeout(backupTimer);
     }
   });
 }
-function processMovieItems(server, items, meta, collect, canSchedule) {
+function visitFolders(folders, visit) {
+  return Promise.all(folders.map((folder) => visit(folder).catch((error) => {
+    if (DEBUG) console.log(`[DhakaFlix] Folder error: ${error.message}`);
+  })));
+}
+function matchesTitle(name, meta, type) {
+  const year = type === "movie" ? meta.year : null;
+  return isTitleMatch(name, meta.title, year, type) || meta.original_title && meta.original_title !== meta.title && isTitleMatch(name, meta.original_title, year, type);
+}
+function processMovieItems(server, items, meta, collect, lookup) {
   return __async(this, null, function* () {
     const streams = [];
     const candidateFolders = [];
@@ -1315,13 +1541,13 @@ function processMovieItems(server, items, meta, collect, canSchedule) {
       if (!item || !item.href) continue;
       const rawName = nameFromUrl(item.href);
       if (isVideoFile(item.href)) {
-        if (isTitleMatch(rawName, meta.title, meta.year, "movie")) {
+        if (matchesTitle(rawName, meta, "movie")) {
           addStreamResult(server, streams, rawName, item.href, item.size);
         }
         continue;
       }
       const isFolder = item.size == null || item.href.endsWith("/");
-      if (isFolder && isTitleMatch(rawName, meta.title, meta.year, "movie")) {
+      if (isFolder && matchesTitle(rawName, meta, "movie")) {
         candidateFolders.push({
           href: item.href,
           name: rawName,
@@ -1331,11 +1557,11 @@ function processMovieItems(server, items, meta, collect, canSchedule) {
     }
     if (streams.length) {
       collect(streams);
-      if (!canSchedule) return;
+      return;
     }
     const topFolders = candidateFolders.sort((a, b) => b.score - a.score).slice(0, 3);
-    yield Promise.allSettled(topFolders.map((folder) => __async(null, null, function* () {
-      const { files } = yield fetchDirectoryEntries(server, folder.href);
+    yield visitFolders(topFolders, (folder) => __async(null, null, function* () {
+      const { files } = yield fetchDirectoryEntries(server, folder.href, lookup);
       const matches = [];
       for (const file of files) {
         if (isVideoFile(file.href)) {
@@ -1343,21 +1569,22 @@ function processMovieItems(server, items, meta, collect, canSchedule) {
         }
       }
       collect(matches);
-    })));
+    }));
   });
 }
 function parentPath(href) {
   const end = href.endsWith("/") ? href.length - 1 : href.length;
   return href.slice(0, href.lastIndexOf("/", end - 1) + 1);
 }
-function processTvItems(server, items, meta, targetSeason, targetEpisode, collect, closed) {
+function processTvItems(server, items, meta, targetSeason, targetEpisode, collect, lookup) {
   return __async(this, null, function* () {
     const streams = [];
     const matchingSeasonFolders = [];
     const candidateShowFolders = [];
-    const matchesShow = (name) => isTitleMatch(name, meta.title, null, "tv");
+    const matchesShow = (name) => matchesTitle(name, meta, "tv");
     let lastParent;
     let verifiedParent;
+    let showParent;
     for (const item of items) {
       if (!item || !item.href) continue;
       const rawName = nameFromUrl(item.href);
@@ -1367,10 +1594,11 @@ function processTvItems(server, items, meta, targetSeason, targetEpisode, collec
           lastParent = parent;
           const folder = nameFromUrl(parent);
           const inSeason = matchesSeasonFolder(folder, targetSeason);
-          verifiedParent = inSeason && (matchesShow(folder) || matchesShow(nameFromUrl(parentPath(parent))));
+          showParent = matchesShow(folder) && (!hasSeasonNumber(folder) || inSeason);
+          verifiedParent = inSeason && (showParent || matchesShow(nameFromUrl(parentPath(parent))));
         }
         if (!matchesEpisodeFile(rawName, targetSeason, targetEpisode, verifiedParent)) continue;
-        if (verifiedParent || matchesShow(rawName)) {
+        if (verifiedParent || showParent || matchesShow(rawName)) {
           addStreamResult(server, streams, rawName, item.href, item.size);
         }
         continue;
@@ -1391,9 +1619,10 @@ function processTvItems(server, items, meta, targetSeason, targetEpisode, collec
     }
     const direct = matchingSeasonFolders.length > 0;
     const folders = direct ? matchingSeasonFolders : candidateShowFolders.sort((a, b) => b.score - a.score);
-    yield Promise.allSettled(folders.slice(0, 2).map((folder) => __async(null, null, function* () {
-      let listing = yield fetchDirectoryEntries(server, folder.href);
-      if (closed()) return;
+    if (folders.length) lookup.extendForSeries();
+    yield visitFolders(folders.slice(0, 2), (folder) => __async(null, null, function* () {
+      let listing = yield fetchDirectoryEntries(server, folder.href, lookup);
+      if (lookup.closed()) return;
       let inSeason = direct;
       if (!direct && listing.folders.length) {
         let season = listing.folders.find((f) => matchesSeasonFolder(f.name, targetSeason));
@@ -1403,14 +1632,14 @@ function processTvItems(server, items, meta, targetSeason, targetEpisode, collec
           )[targetSeason - 1];
         }
         if (!season) return;
-        listing = yield fetchDirectoryEntries(server, season.href);
+        listing = yield fetchDirectoryEntries(server, season.href, lookup);
         inSeason = true;
       }
-      if (closed()) return;
+      if (lookup.closed()) return;
       const matches = [];
       matchAndAddEpisode(server, matches, listing.files, targetSeason, targetEpisode, inSeason);
       collect(matches);
-    })));
+    }));
   });
 }
 function matchAndAddEpisode(server, streams, files, targetSeason, targetEpisode, isInSeasonFolder) {
@@ -1434,6 +1663,7 @@ function addStreamResult(server, streams, fileName, fileHref, sizeInput = null) 
   const directUrl = normalizeStreamUrl(server.mainUrl, fileHref);
   const streamObj = {
     name: "DhakaFlix",
+    provider: server.name,
     title: formatStreamTitle(meta, server.name),
     url: directUrl,
     quality: meta.resolution,
@@ -1454,4 +1684,4 @@ function addStreamResult(server, streams, fileName, fileHref, sizeInput = null) 
   }
   streams.push(streamObj);
 }
-module.exports = { getStreams };
+module.exports = { getStreams, getLastTimings };

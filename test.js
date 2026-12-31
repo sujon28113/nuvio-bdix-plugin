@@ -827,9 +827,10 @@ async function runAllTests() {
   });
 
   // Exercise the built file with a fresh runtime per test, as Nuvio TV does.
-  function loadPlugin(fetch, timers = true) {
+  function loadPlugin(fetch, timers = true, overrides = {}) {
     const context = { module: { exports: {} }, fetch };
     if (timers) Object.assign(context, { setTimeout, clearTimeout });
+    Object.assign(context, overrides);
     const code = require("fs").readFileSync("./providers/bdix-dhakaflix.js", "utf8");
     require("vm").runInNewContext(code, context);
     return context.module.exports;
@@ -1055,6 +1056,236 @@ async function runAllTests() {
       assert(streams[0].url.includes("50.7/"));
     }
     assert.strictEqual(attempts, 1);
+  });
+
+  console.log("\nGroup 14: v2 targeted search and request lifecycle");
+
+  it("Both manifest formats keep the install ID and declare v2 playback capabilities", () => {
+    const manifest = require("./manifest.json");
+    assert.strictEqual(manifest.version, require("./package.json").version);
+    for (const entry of [...manifest.scrapers, ...manifest.providers]) {
+      assert.strictEqual(entry.id, "bdix-dhakaflix");
+      assert.strictEqual(entry.version, manifest.version);
+      assert.strictEqual(entry.supportsExternalPlayer, true);
+      assert(entry.contentLanguage.includes("ko") && entry.contentLanguage.includes("ja"));
+    }
+  });
+
+  it("Language, year and genre choose the relevant DhakaFlix collection", () => {
+    const { collectionPath } = require("./src/bdix-dhakaflix/routing.js");
+    for (const [id, type, lang, genres, suffix] of [
+      ["14", "movie", "hi", [], "Hindi Movies/(2024)/"],
+      ["14", "movie", "ta", [], "SOUTH INDIAN MOVIES/South Movies/2024/"],
+      ["14", "movie", "en", [16], "Animation Movies (1080p)/"],
+      ["7", "movie", "bn", [], "Kolkata Bangla Movies/(2024)/"],
+      ["7", "movie", "ko", [], "Foreign Language Movies/Korean Language/"],
+      ["9", "movie", "en", [99], "Documentary/"],
+      ["9", "tv", "ja", [], "Anime & Cartoon TV Series/"],
+      ["14", "tv", "ko", [], "KOREAN TV & WEB Series/"]
+    ]) {
+      const server = { id, serverName: "DHAKA-FLIX-" + id };
+      const path = collectionPath(server, type, { original_language: lang, genre_ids: genres, year: "2024" });
+      assert.strictEqual(path, "/" + server.serverName + "/" + suffix);
+    }
+  });
+
+  await itAsync("A year hit uses only one POST per movie server and no extra directory GET", async () => {
+    const paths = [];
+    const plugin = loadPlugin(async (url, options) => {
+      if (url.includes("themoviedb.org")) return jsonResponse({ ...title, release_date: "2024-01-03" });
+      paths.push(options.method === "POST" && JSON.parse(options.body).search.href);
+      return jsonResponse({ search: [
+        { href: "/Alpine River 2024/" },
+        { href: "/Alpine.River.2024.1080p.WEB-DL.AAC-GROUP.mkv" }
+      ] });
+    });
+    const streams = await plugin.getStreams("990000");
+    assert.strictEqual(streams.length, 2);
+    assert(streams[0].provider.startsWith("DhakaFlix "));
+    assert.deepStrictEqual(paths, ["/DHAKA-FLIX-14/English Movies (1080p)/(2024) 1080p/",
+      "/DHAKA-FLIX-7/English Movies/(2024)/"]);
+    const stats = plugin.getLastTimings();
+    assert.strictEqual(stats.servers["14"].narrowedPaths, 1);
+    assert.strictEqual(stats.servers["7"].usedRootFallback, false);
+    assert.strictEqual(stats.indexed, false);
+    await plugin.getStreams("872585");
+    assert.strictEqual(plugin.getLastTimings().indexed, true);
+    assert.strictEqual(Object.keys(plugin.getLastTimings().servers).length, 0);
+  });
+
+  await itAsync("A quick year miss can find an adjacent release before a broad scan", async () => {
+    const paths = [];
+    const plugin = loadPlugin(async (url, options) => {
+      if (url.includes("themoviedb.org")) return jsonResponse({ ...title, release_date: "2024-01-03" });
+      const { href } = JSON.parse(options.body).search;
+      paths.push(href);
+      return jsonResponse({ search: href.includes("(2023)") ?
+        [{ href: "/014. Alpine River (2023) 1080p.mkv" }] : [] });
+    });
+    const results = await plugin.getStreams("990000");
+    assert.strictEqual(results.length, 2);
+    assert.strictEqual(paths.length, 6);
+    assert(paths.every(path => /202[345]/.test(path)));
+    assert.strictEqual(plugin.getLastTimings().servers["14"].narrowedPaths, 3);
+  });
+
+  await itAsync("A timed out search is retried on the next lookup without a cooldown", async () => {
+    let count = 0;
+    const plugin = loadPlugin(async url => {
+      if (url.includes("themoviedb.org")) return jsonResponse(title);
+      if (url.includes("50.14/") && ++count === 1) throw new Error("Request timed out");
+      return jsonResponse({ search: [{ href: "/Alpine River 720p.mkv" }] });
+    });
+    assert.strictEqual((await plugin.getStreams("990000")).length, 1);
+    assert.strictEqual(plugin.getLastTimings().servers["14"].status, "timeout");
+    assert.strictEqual((await plugin.getStreams("990000")).length, 2);
+    assert.strictEqual(count, 2);
+  });
+
+  await itAsync("Unusable partition hits widen to the TV root and respect episode numbers", async () => {
+    const paths = [];
+    const plugin = loadPlugin(async (url, options) => {
+      if (url.includes("themoviedb.org")) return jsonResponse(title);
+      const { href } = JSON.parse(options.body).search;
+      paths.push(href);
+      return jsonResponse({ search: [{ href: href.endsWith("/TV-WEB-Series/")
+        ? "/Alpine River/S02E04.mkv" : "/Alpine River/S02E01.mkv" }] });
+    });
+    const result = await plugin.getStreams("990000", "tv", 2, 4);
+    assert.strictEqual(paths.length, 2);
+    assert.strictEqual(result.length, 1);
+    assert(result[0].url.endsWith("S02E04.mkv"));
+    assert(plugin.getLastTimings().servers["12"].usedRootFallback);
+  });
+
+  await itAsync("The alternate title is usable even when only its local name matches", async () => {
+    const plugin = loadPlugin(async (url, options) => {
+      if (url.includes("themoviedb.org")) return jsonResponse({ ...title, original_title: "Monte Verde" });
+      const { pattern } = JSON.parse(options.body).search;
+      return jsonResponse({ search: pattern === "Monte Verde" ? [{ href: "/Monte.Verde.1080p.mkv" }] : [] });
+    }, false);
+    assert.strictEqual((await plugin.getStreams("990000")).length, 1);
+    assert(!isTitleMatch("Monte Verde 2 2024.mkv", "Monte Verde", "2024"));
+    assert(!isTitleMatch("Unrelated Movie 2024.mkv", "映画", "2024"));
+  });
+
+  await itAsync("A shared search survives an earlier caller's grace period", async () => {
+    let unblock;
+    let sharedSignal;
+    let sharedRequests = 0;
+    const wait = new Promise(resolve => { unblock = resolve; });
+    const plugin = loadPlugin(async (url, options) => {
+      if (url.includes("themoviedb.org")) return jsonResponse(title);
+      if (url.includes("50.12/")) {
+        sharedRequests++;
+        sharedSignal = options.signal;
+        await wait;
+        return jsonResponse({ search: [{ href: "/Alpine River S01E02.mkv" }] });
+      }
+      return jsonResponse({ search: [{ href: "/Alpine River S01E01.mkv" }] });
+    }, true, { AbortController });
+    const first = plugin.getStreams("990000", "tv", 1, 1);
+    const second = plugin.getStreams("990000", "tv", 1, 2);
+    const firstLinks = await first;
+    assert(firstLinks[0].url.includes("S01E01"));
+    assert(plugin.getLastTimings().earlyFinish);
+    assert.strictEqual(sharedRequests, 1);
+    assert.strictEqual(sharedSignal.aborted, false);
+    unblock();
+    assert((await second)[0].url.includes("S01E02"));
+  });
+
+  await itAsync("Finishing early aborts unshared work without poisoning host health", async () => {
+    let signal;
+    let attempts = 0;
+    const plugin = loadPlugin(async (url, options) => {
+      if (url.includes("themoviedb.org")) return jsonResponse(title);
+      if (url.includes("50.7/") && ++attempts === 1) {
+        signal = options.signal;
+        return new Promise(() => {});
+      }
+      return jsonResponse({ search: [{ href: "/Alpine River 720p.mkv" }] });
+    }, true, { AbortController });
+    assert.strictEqual((await plugin.getStreams("990000")).length, 1);
+    assert(signal.aborted);
+    assert.strictEqual((await plugin.getStreams("990000")).length, 2);
+    assert.strictEqual(attempts, 2);
+  });
+
+  await itAsync("Search cache expires independently of metadata and probes only recovering hosts", async () => {
+    let now = Date.now();
+    let probes = 0, metadata = 0, searches = 0;
+    const plugin = loadPlugin(async (url, options) => {
+      if (url.includes("themoviedb.org")) {
+        metadata++;
+        return jsonResponse(title);
+      }
+      if (options.method === "HEAD") {
+        probes++;
+        return { status: 405 };
+      }
+      if (!searches++) return { ok: false, status: 503 };
+      return jsonResponse({ search: [{ href: "/Alpine River 720p.mkv" }] });
+    }, true, { Date: { now: () => now } });
+    assert.strictEqual((await plugin.getStreams("990000")).length, 1);
+    assert.strictEqual(probes, 0);
+    now += 16000;
+    assert.strictEqual((await plugin.getStreams("990000")).length, 2);
+    assert.strictEqual(probes, 1);
+    assert.strictEqual(plugin.getLastTimings().probes["14"].status, 405);
+    assert(plugin.getLastTimings().servers["7"].cached);
+    now += 6 * 60000;
+    await plugin.getStreams("990000");
+    assert.strictEqual(searches, 5);
+    assert(plugin.getLastTimings().tmdbCached);
+    assert.strictEqual(metadata, 1);
+    now += 24 * 3600000;
+    await plugin.getStreams("990000");
+    assert.strictEqual(metadata, 2);
+  });
+
+  await itAsync("Overall deadline releases stalled hosts even if fetch ignores abort", async () => {
+    const signals = [];
+    const plugin = loadPlugin(async (url, options) => {
+      if (url.includes("themoviedb.org")) return jsonResponse(title);
+      signals.push(options.signal);
+      return new Promise(() => {});
+    }, true, {
+      AbortController,
+      setTimeout: (fn, ms) => setTimeout(fn, ms > 2500 ? 30 : ms)
+    });
+    assert.strictEqual((await plugin.getStreams("990000")).length, 0);
+    assert(plugin.getLastTimings().deadlineHit);
+    assert.strictEqual(signals.length, 2);
+    assert(signals.every(signal => signal.aborted));
+  });
+
+  await itAsync("Blocking bridges retain a late playable result without starting more work", async () => {
+    let now = 0, searches = 0;
+    const plugin = loadPlugin(async url => {
+      if (url.includes("themoviedb.org")) return jsonResponse(title);
+      now += 3000;
+      searches++;
+      return jsonResponse({ search: [{ href: "/Alpine River 1080p.mkv" }] });
+    }, false, { Date: { now: () => now } });
+    assert.strictEqual((await plugin.getStreams("990000")).length, 1);
+    assert.strictEqual(searches, 1);
+  });
+
+  await itAsync("Matching TV directories can finish past the normal live deadline", async () => {
+    let now = 0;
+    const plugin = loadPlugin(async (url, options) => {
+      if (url.includes("themoviedb.org")) return jsonResponse(title);
+      if (options.method === "POST") {
+        now += 1600;
+        return jsonResponse({ search: [{ href: "/Alpine River/Season 1/" }] });
+      }
+      now += 1500;
+      return { ok: true, text: async () => '<a href="E01.mkv">E01</a>' };
+    }, false, { Date: { now: () => now } });
+    assert.strictEqual((await plugin.getStreams("990000", "tv", 1, 1)).length, 1);
+    const stats = plugin.getLastTimings();
+    assert(stats.extended && !stats.deadlineHit && stats.totalMs === 3100);
   });
 
   // ---------------------------------------------------------------------------

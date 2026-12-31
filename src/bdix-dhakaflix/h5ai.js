@@ -15,9 +15,9 @@ import {
   fetchData
 } from "./utils.js";
 import { parseSizeToBytes, formatBytes } from "./parser.js";
-import { USER_AGENT, REQUEST_TIMEOUT_MS, DEBUG } from "./constants.js";
+import { USER_AGENT, REQUEST_TIMEOUT_MS, SERVERS } from "./constants.js";
 import { memoryCache } from "./cache.js";
-import { isHostDead, markHostDead, markHostAlive } from "./circuitBreaker.js";
+import { isHostDead, markHostDead, markHostAlive, needsProbe, recordProbe } from "./circuitBreaker.js";
 
 /**
  * Returns the optimal search href root.
@@ -52,10 +52,29 @@ export function getServerSearchHref(server, title) {
   return `/${server.serverName}/`;
 }
 
+// Probe only hosts coming out of cooldown. The lookup never waits for HEAD.
+export function probeRecoveringHosts(type, lookup) {
+  if (!lookup.canSchedule) return;
+  for (const server of SERVERS) {
+    if (!server.mediaTypes.includes(type) || !needsProbe(server.mainUrl)) continue;
+    const started = Date.now();
+    const url = server.mainUrl + "/" + server.serverName + "/";
+    fetchData(url, { method: "HEAD" }, 1200, "status", lookup)
+      .catch(() => 0)
+      .then(status => {
+        if (lookup.closed()) return;
+        recordProbe(server.mainUrl, status);
+        lookup.stats.probes[server.id] = {
+          ms: Date.now() - started, ok: status >= 200 && status < 400, status
+        };
+      });
+  }
+}
+
 /**
  * Executes raw h5ai POST search request
  */
-async function executeSearchRequest(server, href, query) {
+async function executeSearchRequest(server, href, query, lookup, stats) {
   const searchUrl = `${server.mainUrl}/${server.serverName}/`;
   const bodyPayload = JSON.stringify({
     action: "get",
@@ -78,7 +97,7 @@ async function executeSearchRequest(server, href, query) {
         },
         body: bodyPayload
       },
-      REQUEST_TIMEOUT_MS
+      REQUEST_TIMEOUT_MS, "json", lookup
     );
 
     if (!data || !Array.isArray(data.search)) return null;
@@ -86,59 +105,42 @@ async function executeSearchRequest(server, href, query) {
     markHostAlive(server.mainUrl);
     return data.search;
   } catch (error) {
-    markHostDead(server.mainUrl);
+    if (isTimeout(error)) stats.status = "timeout";
+    else if (!lookup.closed()) markHostDead(server.mainUrl);
     return null;
   }
 }
 
-/**
- * Searches a DhakaFlix server using the native h5ai search POST endpoint.
- * Includes circuit-breaker check, partitioned routing, and in-memory caching.
- *
- * @param {object} server - Server configuration object
- * @param {string} query - Search query string
- * @param {string} [targetTitle=""] - Canonical media title
- * @param {function} [closed] - Whether the caller has already returned results
- * @returns {Promise<Array<{ href: string, size: number|null, managed?: boolean }>>}
- */
-export async function searchServer(server, query, targetTitle = "", closed = () => false) {
-  if (!server || !query || isHostDead(server.mainUrl)) return [];
+// A slow directory scan does not mean the host is offline.
+function isTimeout(error) {
+  return /timeout|timed out|aborted/i.test(error.message || String(error));
+}
 
-  const searchHref = getServerSearchHref(server, targetTitle || query);
+// Cache each path separately. An empty partition must not hide a root match.
+export async function searchServer(server, query, searchHref, lookup, stats) {
+  if (!query || lookup.closed()) return [];
   const cacheKey = `search_${server.id}_${searchHref}_${query.toLowerCase().trim()}`;
   const cached = memoryCache.get(cacheKey);
   if (cached) {
-    if (DEBUG) console.log(`[DhakaFlix] Cache hit for search: ${cacheKey}`);
+    stats.cacheHits++;
     return cached;
   }
-
-  // 1. Primary search
-  let results = await executeSearchRequest(server, searchHref, query);
-  if (closed()) return [];
-  const validPartition = results !== null;
-
-  // 2. Server 12 fallback if partitioned search found 0 results
-  if (
-    (!results || results.length === 0) &&
-    !isHostDead(server.mainUrl) &&
-    server.id === "12" &&
-    searchHref !== `/DHAKA-FLIX-12/TV-WEB-Series/`
-  ) {
-    results = await executeSearchRequest(
-      server,
-      `/DHAKA-FLIX-12/TV-WEB-Series/`,
-      query
-    );
+  if (isHostDead(server.mainUrl)) {
+    stats.status = "cooldown";
+    return [];
   }
 
-  // Cache genuine empty searches briefly, never transport failures.
-  // Keep very large result sets out of the long-lived TV cache.
-  if (results && results.length && results.length <= 500) {
-    memoryCache.set(cacheKey, results);
-  } else if (validPartition && results && !results.length) {
-    memoryCache.set(cacheKey, results, 30000);
+  stats.requests++;
+  const results = await executeSearchRequest(server, searchHref, query, lookup, stats);
+  if (lookup.closed()) return [];
+  if (!results) {
+    if (stats.status !== "timeout") stats.status = "error";
+    return [];
   }
-  return results || [];
+  if (results.length <= 500) {
+    memoryCache.set(cacheKey, results, results.length ? 5 * 60 * 1000 : 30000);
+  }
+  return results;
 }
 
 /**
@@ -149,7 +151,7 @@ export async function searchServer(server, query, targetTitle = "", closed = () 
  * @param {string} folderHref
  * @returns {Promise<{ folders: Array<{ name: string, href: string }>, files: Array<{ name: string, href: string }> }>}
  */
-export async function fetchDirectoryEntries(server, folderHref) {
+export async function fetchDirectoryEntries(server, folderHref, lookup) {
   if (!server || !folderHref || isHostDead(server.mainUrl)) return { folders: [], files: [] };
 
   const targetUrl = normalizeStreamUrl(server.mainUrl, folderHref);
@@ -168,21 +170,23 @@ export async function fetchDirectoryEntries(server, folderHref) {
         }
       },
       REQUEST_TIMEOUT_MS,
-      "text"
+      "text", lookup
     );
 
     if (html == null) {
       return { folders: [], files: [] };
     }
 
+    const start = Date.now();
     const result = parseDirectoryHtml(html, folderHref);
+    if (lookup) lookup.stats.parseMs += Date.now() - start;
 
     markHostAlive(server.mainUrl);
     const count = result.files.length + result.folders.length;
     if (count && count <= 500) memoryCache.set(cacheKey, result);
     return result;
   } catch (error) {
-    markHostDead(server.mainUrl);
+    if (!isTimeout(error) && (!lookup || !lookup.closed())) markHostDead(server.mainUrl);
     return { folders: [], files: [] };
   }
 }
@@ -307,7 +311,7 @@ const KNOWN_MEDIA_TAGS = new Set([
   "bluray", "bdrip", "brrip", "webrip", "web", "webdl", "dl", "hdtv", "dvdrip",
   "cam", "hdcam", "telesync", "tc", "hevc", "x264", "x265", "h264", "h265",
   "10bit", "hdr", "hdr10", "dts", "aac", "ac3", "ddp5", "atmos", "sub",
-  "esub", "dub", "dubbed", "dual", "audio", "multi", "hindi", "eng", "english",
+  "korean", "japanese", "esub", "dub", "dubbed", "dual", "audio", "multi", "hindi", "eng", "english",
   "bengali", "bangla", "tamil", "telugu", "pack", "complete", "repack", "proper",
   "extended", "remastered", "unrated", "directors", "cut", "season", "ep", "episode",
   "imax", "remux", "criterion", "mkv", "mp4", "avi", "m4v", "webm", "ts"
@@ -331,19 +335,28 @@ export function isTitleMatch(candidateName, targetTitle, targetYear, mediaType =
   if (mediaType === "movie" && (FULL_EPISODE.test(candidateName) || CROSS_EPISODE.test(candidateName))) return false;
 
   // Clean trailing release group at end (e.g. -MsMod, -mkvC)
-  let cleanCand = candidateName.replace(/-[a-zA-Z0-9]+(\.[a-zA-Z0-9]+)?$/, "");
+  const cleanCand = candidateName.replace(/^\d{1,3}\.\s+/, "").replace(/-[a-zA-Z0-9]+(\.[a-zA-Z0-9]+)?$/, "");
 
-  const candTokens = cleanCand
+  let candTokens = cleanCand
     .toLowerCase()
-    .replace(/[^a-z0-9]/g, " ")
+    .replace(/[^a-z0-9\u0900-\u0dff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/g, " ")
     .split(/\s+/)
     .filter(Boolean);
 
   const targetTokens = targetTitle
     .toLowerCase()
-    .replace(/[^a-z0-9]/g, " ")
+    .replace(/[^a-z0-9\u0900-\u0dff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/g, " ")
     .split(/\s+/)
     .filter(Boolean);
+
+  if (!targetTokens.length) return false;
+
+  // Release groups and episode names after a date, quality or episode marker
+  // are not part of the title. Keep numbers when they belong to the title.
+  const boundary = candTokens.findIndex((token, i) => i > 0 &&
+    /^(?:19\d{2}|20\d{2}|s\d+e\d+|\d+x\d+|2160p|1080p|720p|480p|4k|bluray|webdl|webrip)$/.test(token) &&
+    !targetTokens.includes(token));
+  if (boundary > 0) candTokens = candTokens.slice(0, boundary);
 
   const sigTarget = targetTokens.filter((t) => !STOP_WORDS.has(t));
   const reqTarget = sigTarget.length > 0 ? sigTarget : targetTokens;
@@ -379,7 +392,7 @@ export function isTitleMatch(candidateName, targetTitle, targetYear, mediaType =
     if (/^s\d+(e\d+)?$/i.test(t)) return false;
     if (/^e\d+$/i.test(t)) return false;
     if (/^\d+x\d+$/i.test(t)) return false;
-    if (/^\d{1,2}$/.test(t)) return false;
+    if (/^\d{1,2}$/.test(t) && (mediaType === "tv" || candTokens[0] === t)) return false;
     return true;
   });
 
@@ -406,7 +419,8 @@ export function scoreMatch(candidateName, targetTitle, targetYear) {
   if (targetYear && lowerName.includes(targetYear)) score += 30;
 
   // Prefer 1080p / 4K / BluRay
-  if (lowerName.includes("1080p")) score += 10;
+  if (lowerName.includes("2160p") || lowerName.includes("4k")) score += 15;
+  else if (lowerName.includes("1080p")) score += 10;
   if (lowerName.includes("bluray")) score += 5;
   if (lowerName.includes("hevc") || lowerName.includes("x265")) score += 5;
 

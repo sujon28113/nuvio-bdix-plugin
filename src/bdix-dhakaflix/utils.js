@@ -217,11 +217,11 @@ export function cleanFileName(fileName) {
  * @param {string} [originalTitle]
  * @returns {string[]}
  */
-export function generateSearchQueries(title, originalTitle) {
+export function generateSearchQueries(title, originalTitle, year) {
   const queries = new Set();
   if (!title) return [];
 
-  const cleaned = cleanTitle(title);
+  const cleaned = cleanTitle(title).replace(/[\\/:*?"<>|]+/g, " ").replace(/\s+/g, " ").trim();
   if (cleaned) queries.add(cleaned);
 
   // If title has colon (e.g., "Dune: Part Two" or "Spider-Man: Across the Spider-Verse")
@@ -246,51 +246,67 @@ export function generateSearchQueries(title, originalTitle) {
     }
   }
 
-  return Array.from(queries);
+  const stripped = cleaned.replace(/&/g, " and ").replace(/[.,!?'’()\[\]_-]+/g, " ").replace(/\s+/g, " ").trim();
+  if (stripped) queries.add(stripped);
+  if (queries.size === 1 && year && !cleaned.includes(year)) queries.add(cleaned + " " + year);
+  return Array.from(queries).filter(Boolean);
 }
 
 // Share the parsed body, since a Response can only be consumed once.
 // The key includes the POST body so different searches stay independent.
 const pending = new Map();
 
-export async function fetchData(url, options = {}, timeoutMs = REQUEST_TIMEOUT_MS, format = "json") {
+export async function fetchData(url, options = {}, timeoutMs = REQUEST_TIMEOUT_MS, format = "json", lookup) {
+  if (lookup && lookup.closed(true)) return null;
   const key = JSON.stringify([url, options.method, options.body, format, timeoutMs]);
-  if (pending.has(key)) return pending.get(key);
-  const request = readBody(url, options, timeoutMs, format);
-  pending.set(key, request);
+  let job = pending.get(key);
+  if (!job) {
+    job = { users: 0 };
+    job.body = readBody(job, url, options, timeoutMs, format);
+    pending.set(key, job);
+  }
+  job.users++;
   try {
-    return await request;
+    return await (lookup ? Promise.race([job.body, lookup.stopped]) : job.body);
   } finally {
-    pending.delete(key);
+    // Another episode may still be waiting for this exact response.
+    if (--job.users === 0) {
+      pending.delete(key);
+      if (job.cancel) job.cancel();
+    }
   }
 }
 
-async function readBody(url, options, timeoutMs, format) {
+async function readBody(job, url, options, timeoutMs, format) {
   const headers = Object.assign({ "User-Agent": USER_AGENT, Accept: "*/*" }, options.headers);
   const controller = typeof AbortController === "function" ? new AbortController() : null;
   const init = Object.assign({}, options, { headers });
   if (controller) init.signal = controller.signal;
 
   const request = fetch(url, init).then(response => {
+    if (format === "status") return response.status;
     if (response.status === 0 || response.status === 429 || response.status >= 500) {
       throw new Error("Provider unavailable: " + response.status);
     }
     return response.ok ? response[format]() : null;
   });
-  // Some Nuvio hosts expose fetch but no browser timers. In those
-  // runtimes the native transport enforces its own timeout.
-  if (typeof setTimeout !== "function" || typeof clearTimeout !== "function") return request;
-
   let timer;
-  const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => {
-      reject(new Error("Provider request timed out"));
+  const interrupt = new Promise((resolve, reject) => {
+    job.cancel = () => {
+      resolve(null);
       if (controller) controller.abort();
-    }, timeoutMs);
+    };
+    if (typeof setTimeout === "function" && typeof clearTimeout === "function") {
+      timer = setTimeout(() => {
+        reject(new Error("Provider request timed out"));
+        if (controller) controller.abort();
+      }, timeoutMs);
+    }
   });
   try {
-    return await Promise.race([request, timeout]);
+    return await Promise.race([request, interrupt]);
   } finally {
-    clearTimeout(timer);
+    job.cancel = null;
+    if (timer !== undefined) clearTimeout(timer);
   }
 }

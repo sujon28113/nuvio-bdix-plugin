@@ -21,9 +21,9 @@ export const DEFAULT_HEADERS = {
   "Accept": "*/*"
 };
 
-// Aggressive network timeouts (Step 2, Rule 2: 3000ms for BDIX, 4000ms for TMDB)
-export const REQUEST_TIMEOUT_MS = 3000;
-export const TMDB_TIMEOUT_MS = 4000;
+// The live lookup also has an overall budget across requests.
+export const REQUEST_TIMEOUT_MS = 2500;
+export const TMDB_TIMEOUT_MS = 2500;
 
 // All known DhakaFlix BDIX Cluster Servers
 export const SERVERS = [

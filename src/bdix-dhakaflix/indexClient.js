@@ -210,6 +210,7 @@ export async function lookupStaticIndex(tmdbId, mediaType = "movie", season = nu
 
       const streamObj = {
         name: "DhakaFlix ⚡",
+        provider: serverName,
         title: formatStreamTitle(meta, serverName),
         url: directUrl,
         quality: meta.resolution,

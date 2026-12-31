@@ -19,3 +19,19 @@ export function markHostDead(hostUrl) {
 export function markHostAlive(hostUrl) {
   failures.delete(hostUrl);
 }
+
+export function needsProbe(hostUrl) {
+  const state = failures.get(hostUrl);
+  return !!state && !isHostDead(hostUrl) && Date.now() >= (state.nextProbe || 0);
+}
+
+export function recordProbe(hostUrl, status) {
+  const state = failures.get(hostUrl);
+  if (!state || isHostDead(hostUrl)) return;
+  if (status >= 200 && status < 400) {
+    markHostAlive(hostUrl);
+  } else {
+    // Some servers reject HEAD but serve POST. Never fail a host on HEAD alone.
+    state.nextProbe = Date.now() + 60000;
+  }
+}

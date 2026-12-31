@@ -7,7 +7,9 @@
 
 import { fetchData } from "./utils.js";
 import { TMDB_TIMEOUT_MS } from "./constants.js";
-import { memoryCache } from "./cache.js";
+import { BoundedCache } from "./cache.js";
+
+const metadata = new BoundedCache(50, 24 * 60 * 60 * 1000);
 
 /**
  * Resolves TMDB ID to title metadata with in-memory caching.
@@ -17,7 +19,7 @@ import { memoryCache } from "./cache.js";
  * @param {string} apiKey - TMDB v3 API key
  * @returns {Promise<{ title: string, original_title: string, year: string, original_language: string, genre_ids: number[] } | null>}
  */
-export async function getTmdbMetadata(tmdbId, mediaType, apiKey) {
+export async function getTmdbMetadata(tmdbId, mediaType, apiKey, lookup) {
   if (!tmdbId || !apiKey) {
     return null;
   }
@@ -26,15 +28,16 @@ export async function getTmdbMetadata(tmdbId, mediaType, apiKey) {
   const cacheKey = `tmdb_${type}_${tmdbId}`;
 
   // Check in-memory cache
-  const cached = memoryCache.get(cacheKey);
+  const cached = metadata.get(cacheKey);
   if (cached) {
+    if (lookup) lookup.stats.tmdbCached = true;
     return cached;
   }
 
   const url = `https://api.themoviedb.org/3/${type}/${tmdbId}?api_key=${apiKey}`;
 
   try {
-    const data = await fetchData(url, { method: "GET" }, TMDB_TIMEOUT_MS);
+    const data = await fetchData(url, { method: "GET" }, TMDB_TIMEOUT_MS, "json", lookup);
     if (!data) return null;
 
     // Extract genre IDs from genre objects if present
@@ -66,7 +69,7 @@ export async function getTmdbMetadata(tmdbId, mediaType, apiKey) {
     }
 
     if (result && result.title) {
-      memoryCache.set(cacheKey, result);
+      metadata.set(cacheKey, result);
     }
 
     return result;

@@ -1,7 +1,7 @@
 {
   "manifestVersion": 1,
   "name": "DhakaFlix BDIX Repository",
-  "version": "1.2.0",
+  "version": "2.0.0",
   "description": "DhakaFlix BDIX plugin for Nuvio TV and Nuvio Mobile. Find movies and TV episodes on supported BDIX networks in Bangladesh.",
   "author": "Antigravity",
   "scrapers": [
@@ -9,7 +9,7 @@
       "id": "bdix-dhakaflix",
       "name": "DhakaFlix",
       "description": "Search DhakaFlix for movies and TV episodes in Nuvio. Supports multiple video qualities and dual audio. Requires BDIX access to DhakaFlix.",
-      "version": "1.2.0",
+      "version": "2.0.0",
       "author": "Antigravity",
       "supportedTypes": [
         "movie",
@@ -25,8 +25,11 @@
       "contentLanguage": [
         "bn",
         "en",
-        "hi"
-      ]
+        "hi",
+        "ko",
+        "ja"
+      ],
+      "supportsExternalPlayer": true
     }
   ],
   "providers": [
@@ -34,7 +37,7 @@
       "id": "bdix-dhakaflix",
       "name": "DhakaFlix",
       "description": "Search DhakaFlix for movies and TV episodes in Nuvio. Supports multiple video qualities and dual audio. Requires BDIX access to DhakaFlix.",
-      "version": "1.2.0",
+      "version": "2.0.0",
       "author": "Antigravity",
       "supportedTypes": [
         "movie",
@@ -50,8 +53,11 @@
       "contentLanguage": [
         "bn",
         "en",
-        "hi"
-      ]
+        "hi",
+        "ko",
+        "ja"
+      ],
+      "supportsExternalPlayer": true
     }
   ]
 }
