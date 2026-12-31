@@ -404,14 +404,14 @@ async function runAllTests() {
         };
 
         // Episode 1 (Cold)
-        const ep1Streams = await provider.getStreams("1396", "tv", 1, 1);
+        const ep1Streams = await provider.getStreams("990000", "tv", 1, 1);
         assert.strictEqual(ep1Streams.length, 1);
         assert.ok(ep1Streams[0].title.includes("S01E01"));
         assert.strictEqual(tmdbCalls, 1);
         assert.strictEqual(dhakaFlixSearchCalls, 1);
 
         // Episode 2 (Cached TMDB & Search)
-        const ep2Streams = await provider.getStreams("1396", "tv", 1, 2);
+        const ep2Streams = await provider.getStreams("990000", "tv", 1, 2);
         assert.strictEqual(ep2Streams.length, 1);
         assert.ok(ep2Streams[0].title.includes("S01E02"));
         // Confirm cache prevented duplicate network requests
@@ -824,6 +824,99 @@ async function runAllTests() {
         `Bundle must not require Node built-in module: "${mod}"`
       );
     }
+  });
+
+  // Exercise the built file with a fresh runtime per test, as Nuvio TV does.
+  function loadPlugin(fetch, timers = true) {
+    const context = { module: { exports: {} }, fetch };
+    if (timers) Object.assign(context, { setTimeout, clearTimeout });
+    const code = require("fs").readFileSync("./providers/bdix-dhakaflix.js", "utf8");
+    require("vm").runInNewContext(code, context);
+    return context.module.exports;
+  }
+
+  const jsonResponse = data => ({ ok: true, json: async () => data });
+  const title = { title: "Alpine River", name: "Alpine River", original_language: "en" };
+
+  await itAsync("Bundled movies and episodes need no network requests", async () => {
+    let calls = 0;
+    const plugin = loadPlugin(async () => { calls++; return { ok: false }; });
+    const movie = await plugin.getStreams("872585", "movie");
+    const episode = await plugin.getStreams("1396", "series", "1", "2");
+    assert(movie.length > 0);
+    assert(episode[0].url.includes("S01E02"));
+    assert.strictEqual(calls, 0);
+  });
+
+  await itAsync("Concurrent episodes share live metadata, search and season listings", async () => {
+    const requests = [];
+    const plugin = loadPlugin(async (url, options) => {
+      requests.push(url);
+      if (url.includes("themoviedb.org")) return jsonResponse(title);
+      if (options.method === "POST") {
+        return jsonResponse({ search: [{ href: "/shows/Alpine River/" }] });
+      }
+      const html = url.includes("Season")
+        ? '<a href="Alpine.River.S01E01.mkv">E01</a><a href="Alpine.River.S01E02.mkv">E02</a>'
+        : '<a href="Season%201/">Season 1</a>';
+      return { ok: true, text: async () => html };
+    });
+    const [first, second] = await Promise.all([1, 2].map(ep =>
+      plugin.getStreams("990000", "tv", 1, ep)
+    ));
+    assert(first[0].url.includes("S01E01"));
+    assert(second[0].url.includes("S01E02"));
+    assert.strictEqual(requests.length, 4);
+    assert(requests[0].includes("themoviedb.org"));
+  });
+
+  await itAsync("Timerless bridge stops after the first successful movie search", async () => {
+    let calls = 0;
+    const plugin = loadPlugin(async url => {
+      calls++;
+      if (url.includes("themoviedb.org")) return jsonResponse(title);
+      return jsonResponse({ search: [{ href: "/Alpine River 1080p.mkv", size: 1234 }] });
+    }, false);
+    const streams = await plugin.getStreams("990000", "movie");
+    assert.strictEqual(streams.length, 1);
+    assert.strictEqual(calls, 2);
+  });
+
+  await itAsync("A stalled response body cannot hold a playable result", async () => {
+    let release;
+    let finished = false;
+    const stalled = new Promise(resolve => { release = resolve; });
+    const plugin = loadPlugin(async url => {
+      if (url.includes("themoviedb.org")) return jsonResponse(title);
+      if (url.includes("50.7/")) {
+        return { ok: true, json: async () => {
+          await stalled;
+          finished = true;
+          return { search: [] };
+        }};
+      }
+      return jsonResponse({ search: [{ href: "/Alpine River 1080p.mkv", size: 1234 }] });
+    });
+    const safety = setTimeout(release, 1500);
+    try {
+      const results = await plugin.getStreams("990000", "movie");
+      assert.strictEqual(results.length, 1);
+      assert.strictEqual(finished, false);
+    } finally {
+      clearTimeout(safety);
+      release();
+    }
+  });
+
+  await itAsync("An empty response still allows slower fallback hosts to match", async () => {
+    const plugin = loadPlugin(async url => {
+      if (url.includes("themoviedb.org")) return jsonResponse(title);
+      if (!url.includes("50.9/")) return jsonResponse({ search: [] });
+      return jsonResponse({ search: [{ href: "/Alpine River S02E03.mkv", size: 5000 }] });
+    });
+    const results = await plugin.getStreams("990000", "tv", 2, 3);
+    assert.strictEqual(results.length, 1);
+    assert(results[0].url.includes("S02E03"));
   });
 
   // ---------------------------------------------------------------------------

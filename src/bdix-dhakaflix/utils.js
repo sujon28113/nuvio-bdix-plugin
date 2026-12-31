@@ -244,53 +244,46 @@ export function generateSearchQueries(title, originalTitle) {
   return Array.from(queries);
 }
 
-/**
- * Safe fetch with configurable timeout (works across Node, Hermes, and QuickJS)
- *
- * @param {string} url
- * @param {RequestInit} [options={}]
- * @param {number} [timeoutMs=REQUEST_TIMEOUT_MS]
- * @returns {Promise<Response>}
- */
-export function fetchWithTimeout(url, options = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
-  return new Promise((resolve, reject) => {
-    let controller = null;
-    let timer = null;
+// Share the parsed body, since a Response can only be consumed once.
+// The key includes the POST body so different searches stay independent.
+const pending = new Map();
 
-    if (typeof AbortController !== "undefined") {
-      controller = new AbortController();
-      options.signal = controller.signal;
-    }
+export async function fetchData(url, options = {}, timeoutMs = REQUEST_TIMEOUT_MS, format = "json") {
+  const key = JSON.stringify([url, options.method, options.body, format, timeoutMs]);
+  if (pending.has(key)) return pending.get(key);
+  const request = readBody(url, options, timeoutMs, format);
+  pending.set(key, request);
+  try {
+    return await request;
+  } finally {
+    pending.delete(key);
+  }
+}
 
-    timer = setTimeout(() => {
-      if (controller) {
-        try {
-          controller.abort();
-        } catch (e) {
-          // ignore
-        }
-      }
-      reject(new Error(`Fetch timed out after ${timeoutMs}ms for ${url}`));
-    }, timeoutMs);
+async function readBody(url, options, timeoutMs, format) {
+  const headers = Object.assign({ "User-Agent": USER_AGENT, Accept: "*/*" }, options.headers);
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const init = Object.assign({}, options, { headers });
+  if (controller) init.signal = controller.signal;
 
-    // Merge default headers
-    const headers = Object.assign(
-      {
-        "User-Agent": USER_AGENT,
-        "Accept": "*/*"
-      },
-      options.headers || {}
-    );
-    options.headers = headers;
-
-    fetch(url, options)
-      .then((res) => {
-        clearTimeout(timer);
-        resolve(res);
-      })
-      .catch((err) => {
-        clearTimeout(timer);
-        reject(err);
-      });
+  const request = fetch(url, init).then(response => {
+    if (response.status === 0) throw new Error("Network failure");
+    return response.ok ? response[format]() : null;
   });
+  // Some Nuvio hosts expose fetch but no browser timers. In those
+  // runtimes the native transport enforces its own timeout.
+  if (typeof setTimeout !== "function" || typeof clearTimeout !== "function") return request;
+
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error("Provider request timed out"));
+      if (controller) controller.abort();
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([request, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }

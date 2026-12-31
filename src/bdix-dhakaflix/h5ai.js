@@ -12,7 +12,7 @@ import {
   nameFromUrl,
   isVideoFile,
   normalizeStreamUrl,
-  fetchWithTimeout
+  fetchData
 } from "./utils.js";
 import { parseSizeToBytes, formatBytes } from "./parser.js";
 import { USER_AGENT, REQUEST_TIMEOUT_MS, DEBUG } from "./constants.js";
@@ -67,7 +67,7 @@ async function executeSearchRequest(server, href, query) {
   });
 
   try {
-    const res = await fetchWithTimeout(
+    const data = await fetchData(
       searchUrl,
       {
         method: "POST",
@@ -81,9 +81,6 @@ async function executeSearchRequest(server, href, query) {
       REQUEST_TIMEOUT_MS
     );
 
-    if (!res.ok) return [];
-
-    const data = await res.json();
     if (!data || !Array.isArray(data.search)) return [];
 
     markHostAlive(server.mainUrl);
@@ -126,6 +123,7 @@ export async function searchServer(server, query, targetTitle = "") {
   // 2. Server 12 fallback if partitioned search found 0 results
   if (
     (!results || results.length === 0) &&
+    !isHostDead(server.mainUrl) &&
     server.id === "12" &&
     searchHref !== `/DHAKA-FLIX-12/TV-WEB-Series/`
   ) {
@@ -168,7 +166,7 @@ export async function fetchDirectoryEntries(server, folderHref) {
   const targetUrl = normalizeStreamUrl(server.mainUrl, folderHref);
 
   try {
-    const res = await fetchWithTimeout(
+    const html = await fetchData(
       targetUrl,
       {
         method: "GET",
@@ -177,14 +175,14 @@ export async function fetchDirectoryEntries(server, folderHref) {
           "User-Agent": USER_AGENT
         }
       },
-      REQUEST_TIMEOUT_MS
+      REQUEST_TIMEOUT_MS,
+      "text"
     );
 
-    if (!res.ok) {
+    if (html == null) {
       return { folders: [], files: [] };
     }
 
-    const html = await res.text();
     const result = parseDirectoryHtml(html, folderHref);
 
     markHostAlive(server.mainUrl);

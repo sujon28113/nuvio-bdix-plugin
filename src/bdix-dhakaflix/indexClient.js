@@ -1,18 +1,7 @@
-/**
- * Static Catalog Index Fast-Path Client for NuvioTV
- *
- * Fetches pre-indexed, TMDB-linked video streams from hash-sharded static JSON
- * databases hosted on raw GitHub with automatic jsDelivr CDN fallback.
- *
- * Strict Hermes / QuickJS constraints:
- * - Zero Node.js built-in modules
- * - Pure global fetch with timeout
- * - Bounded LRU in-memory shard caching
- * - Sub-second (~150-300ms) stream retrieval
- */
-
+// The build includes a bounded snapshot. Source-only consumers and shards
+// beyond the build budget use the original GitHub and CDN endpoints.
 import { USER_AGENT, DEBUG } from "./constants.js";
-import { normalizeStreamUrl, nameFromUrl, cleanFileName } from "./utils.js";
+import { normalizeStreamUrl, fetchData } from "./utils.js";
 import { parseMediaMetadata, formatStreamTitle, sortStreams } from "./parser.js";
 import { BoundedCache } from "./cache.js";
 
@@ -48,6 +37,7 @@ const SERVER_NAMES = {
 // =============================================================================
 
 // Shard cache: holds up to 15 shards with 30-minute TTL
+const catalog = typeof __BDIX_CATALOG__ === "undefined" ? null : __BDIX_CATALOG__;
 const shardCache = new BoundedCache(15, 30 * 60 * 1000);
 
 // Meta cache: single item, 30-minute TTL
@@ -71,40 +61,9 @@ export function getShardKey(tmdbId) {
  * Lightweight fetch helper with timeout
  */
 async function fetchIndexJson(url, timeoutMs = 3500) {
-  let controller = null;
-  let timer = null;
-
-  if (typeof AbortController !== "undefined") {
-    controller = new AbortController();
-  }
-
-  const fetchPromise = fetch(url, {
-    method: "GET",
-    signal: controller ? controller.signal : undefined,
-    headers: {
-      "Accept": "application/json",
-      "User-Agent": USER_AGENT
-    }
-  });
-
-  const timeoutPromise = new Promise((_, reject) => {
-    timer = setTimeout(() => {
-      if (controller) {
-        try {
-          controller.abort();
-        } catch (e) {}
-      }
-      reject(new Error(`Fetch timed out for ${url}`));
-    }, timeoutMs);
-  });
-
   try {
-    const res = await Promise.race([fetchPromise, timeoutPromise]);
-    clearTimeout(timer);
-    if (!res.ok) return null;
-    return await res.json();
-  } catch (err) {
-    clearTimeout(timer);
+    return await fetchData(url, { headers: { Accept: "application/json" } }, timeoutMs);
+  } catch {
     return null;
   }
 }
@@ -113,6 +72,7 @@ async function fetchIndexJson(url, timeoutMs = 3500) {
  * Fetches index/meta.json with CDN fallback and in-memory caching
  */
 export async function getIndexMeta() {
+  if (catalog) return catalog;
   const now = Date.now();
   if (cachedMeta && now < metaExpiry) {
     return cachedMeta;
@@ -154,6 +114,16 @@ export async function fetchShard(subDir, shardKey) {
   }
 
   const shardPath = `${subDir}/${shardKey}.json`;
+
+  if (catalog) {
+    const local = catalog.shards[shardPath];
+    if (local === undefined) return null;
+    if (local !== null) {
+      const parsed = JSON.parse(local);
+      shardCache.set(cacheKey, parsed);
+      return parsed;
+    }
+  }
 
   // 1. Primary raw GitHub fetch
   let data = await fetchIndexJson(`${PRIMARY_INDEX_BASE}/${shardPath}`, 3500);
@@ -261,7 +231,7 @@ export async function lookupStaticIndex(tmdbId, mediaType = "movie", season = nu
     }
 
     if (DEBUG) {
-      console.log(`[DhakaFlix Index] ⚡ HIT! Discovered ${streams.length} stream(s) for ${type} ${tmdbId} in ~150ms.`);
+      console.log(`[DhakaFlix Index] ⚡ HIT! Discovered ${streams.length} stream(s) for ${type} ${tmdbId}.`);
     }
 
     return sortStreams(streams);

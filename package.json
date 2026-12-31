@@ -1,6 +1,6 @@
 {
   "name": "nuvio-provider-bdix-dhakaflix",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Native Nuvio media streaming provider for DhakaFlix BDIX servers ported from CloudStream",
   "main": "providers/bdix-dhakaflix.js",
   "scripts": {

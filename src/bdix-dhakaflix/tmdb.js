@@ -5,7 +5,7 @@
  * Includes in-memory caching to make subsequent lookups instantaneous.
  */
 
-import { fetchWithTimeout } from "./utils.js";
+import { fetchData } from "./utils.js";
 import { TMDB_TIMEOUT_MS } from "./constants.js";
 import { memoryCache } from "./cache.js";
 
@@ -34,13 +34,7 @@ export async function getTmdbMetadata(tmdbId, mediaType, apiKey) {
   const url = `https://api.themoviedb.org/3/${type}/${tmdbId}?api_key=${apiKey}`;
 
   try {
-    const res = await fetchWithTimeout(url, { method: "GET" }, TMDB_TIMEOUT_MS);
-    if (!res.ok) {
-      console.error(`[DhakaFlix] TMDB API returned HTTP ${res.status} for ${type}/${tmdbId}`);
-      return null;
-    }
-
-    const data = await res.json();
+    const data = await fetchData(url, { method: "GET" }, TMDB_TIMEOUT_MS);
     if (!data) return null;
 
     // Extract genre IDs from genre objects if present

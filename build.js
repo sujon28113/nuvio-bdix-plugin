@@ -47,6 +47,32 @@ function getProvidersToBuild() {
     .map((d) => d.name);
 }
 
+// Nuvio can start a fresh JS runtime for each lookup. Keep small shards in
+// the bundle as strings so only the requested shard needs JSON parsing.
+// Larger catalogs retain the existing remote lookup for overflow shards.
+function buildCatalog() {
+  const indexDir = path.join(__dirname, "index");
+  const { hosts } = JSON.parse(fs.readFileSync(path.join(indexDir, "meta.json"), "utf8"));
+  const shards = {};
+  let remaining = 128 * 1024;
+  for (const type of ["m", "t"]) {
+    const dir = path.join(indexDir, type);
+    for (const file of fs.readdirSync(dir).sort()) {
+      if (!/^[0-9]{2}\.json$/.test(file)) continue;
+      const data = JSON.stringify(JSON.parse(fs.readFileSync(path.join(dir, file), "utf8")));
+      const size = Buffer.byteLength(data);
+      const key = type + "/" + file;
+      if (size <= remaining) {
+        shards[key] = data;
+        remaining -= size;
+      } else {
+        shards[key] = null;
+      }
+    }
+  }
+  return { hosts, shards };
+}
+
 async function buildProvider(providerName, shouldMinify = false) {
   const providerDir = path.join(srcDir, providerName);
   const entryPoint = path.join(providerDir, "index.js");
@@ -61,6 +87,9 @@ async function buildProvider(providerName, shouldMinify = false) {
     await esbuild.build({
       entryPoints: [entryPoint],
       bundle: true,
+      define: providerName === "bdix-dhakaflix"
+        ? { __BDIX_CATALOG__: JSON.stringify(buildCatalog()) }
+        : {},
       outfile: outFile,
       format: "cjs",
       platform: "neutral",
@@ -69,7 +98,7 @@ async function buildProvider(providerName, shouldMinify = false) {
       sourcemap: false,
       external: EXTERNAL_MODULES,
       banner: {
-        js: `/**\n * ${providerName} - Built for Nuvio\n * Generated: ${new Date().toISOString()}\n */`
+        js: `/**\n * ${providerName} - Built for Nuvio\n */`
       },
       logLevel: "warning"
     });
@@ -110,6 +139,7 @@ async function main() {
     else failed++;
   }
 
+  if (failed) process.exitCode = 1;
   console.log(`\n✨ Build Complete: ${success} built, ${failed} failed.\n`);
 }
 
