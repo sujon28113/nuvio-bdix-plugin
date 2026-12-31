@@ -88,16 +88,6 @@ async function main() {
     return;
   }
 
-  const cacheData = (RESUME && !FORCE)
-    ? readJsonFile(CACHE_FILE, { tmdbMatches: {}, processedFolders: {}, fileSizes: {} })
-    : { tmdbMatches: {}, processedFolders: {}, fileSizes: {} };
-
-  const queue = new CatalogQueue({
-    pendingFile: PENDING_FILE,
-    unresolvedFile: path.join(INDEX_DIR, "unresolved.json"),
-    overridesFile: path.join(INDEX_DIR, "overrides.json")
-  }).load();
-
   // Apply overrides first if present
   if (Object.keys(queue.overrides.entries || {}).length) {
     console.log("🛠️  Found existing overrides; applying them before crawl...");

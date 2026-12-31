@@ -15,10 +15,10 @@ const {
   loadTmdbKey,
   ROOT_DIR,
   DEFAULT_ROOT
-} = require("./config");
-const { readJsonFile, writeJsonAtomic, writeShards, writeMeta, ensureDir } = require("./store");
-const { Crawler } = require("./crawler");
-const { CatalogQueue } = require("./queue");
+} = require("./indexer/config");
+const { readJsonFile, writeJsonAtomic, writeShards, writeMeta, ensureDir } = require("./indexer/store");
+const { Crawler } = require("./indexer/crawler");
+const { CatalogQueue } = require("./indexer/queue");
 
 const PORT = process.env.BDIX_RUNNER_PORT || 8787;
 const CACHE_DIR = path.join(ROOT_DIR, ".cache");
