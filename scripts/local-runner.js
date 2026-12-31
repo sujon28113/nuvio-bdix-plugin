@@ -110,11 +110,15 @@ async function runSyncPipeline(options = {}) {
         }
         if (evt.phase === "probe_complete" && Array.isArray(evt.probeResults)) {
           for (const p of evt.probeResults) {
-            log(p.ok ? `✅ ${p.host} reachable (${p.detail})` : `❌ ${p.host} unreachable (${p.detail})`);
+            log(p.ok ? `✅ ${p.host} reachable (${p.detail})` : `⚠️ ${p.host} unreachable (${p.detail}) — skipping`);
           }
           if (evt.reachableCount === 0) {
-            log("❌ No BDIX host is reachable. Your phone is probably not on a BDIX network (or the servers are down).");
+            log("❌ No BDIX host is reachable. Connect to BDIX Wi-Fi.");
           }
+          return;
+        }
+        if (evt.phase === "skipping_host" && evt.host) {
+          log(`⏭️ Skipping server ${evt.server} (${evt.host}) because it is offline.`);
           return;
         }
         if (evt.phase === "crawling" && evt.category) {

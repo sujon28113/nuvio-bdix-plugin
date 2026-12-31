@@ -447,6 +447,10 @@ class Crawler {
     const hostIndex = 0;
     const host = this.hosts[hostIndex];
     if (!host) return;
+    if (this.unreachableHosts && this.unreachableHosts.has(host)) {
+      this.report("skipping_host", { server: "14", host });
+      return;
+    }
 
     const categories = [
       "/DHAKA-FLIX-14/English Movies (1080p)/",
@@ -532,6 +536,10 @@ class Crawler {
     const hostIndex = 1;
     const host = this.hosts[hostIndex];
     if (!host) return;
+    if (this.unreachableHosts && this.unreachableHosts.has(host)) {
+      this.report("skipping_host", { server: "12", host });
+      return;
+    }
 
     const partitions = [
       "/DHAKA-FLIX-12/TV-WEB-Series/TV Series ♥  A  —  L/",
@@ -565,6 +573,10 @@ class Crawler {
     const hostIndex = 2;
     const host = this.hosts[hostIndex];
     if (!host) return;
+    if (this.unreachableHosts && this.unreachableHosts.has(host)) {
+      this.report("skipping_host", { server: "7", host });
+      return;
+    }
 
     const categories = [
       "/DHAKA-FLIX-7/English Movies/",
@@ -608,6 +620,10 @@ class Crawler {
     const hostIndex = 3;
     const host = this.hosts[hostIndex];
     if (!host) return;
+    if (this.unreachableHosts && this.unreachableHosts.has(host)) {
+      this.report("skipping_host", { server: "9", host });
+      return;
+    }
 
     const categories = [
       "/DHAKA-FLIX-9/Awards & TV Shows/",
@@ -651,6 +667,7 @@ class Crawler {
     this.report("probing");
     const probeResults = await this.probeHosts(this.serverRoots);
     const reachable = probeResults.filter((p) => p.ok);
+    this.unreachableHosts = new Set(probeResults.filter((p) => !p.ok).map((p) => p.host));
     this.report("probe_complete", { probeResults, reachableCount: reachable.length });
 
     this.report("starting");
