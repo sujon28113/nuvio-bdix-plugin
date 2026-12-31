@@ -10,16 +10,7 @@
  * - Direct episode file extraction from search results
  */
 
-// =============================================================================
-// TMDB API KEY CONFIGURATION
-// Configured with personal TMDB v3 API key.
-// =============================================================================
-const TMDB_API_KEY = "e80ea2a38c45dc7aaccf08b1babcd3a7";
-
-// Optional community fallback key (from reference CloudStream extension)
-const FALLBACK_TMDB_KEY = "e6333b32409e02a4a6eba6fb7ff866bb";
-
-import { USER_AGENT, DEBUG } from "./constants.js";
+import { USER_AGENT, DEBUG, TMDB_API_KEY, FALLBACK_TMDB_KEY } from "./constants.js";
 import { lookupStaticIndex } from "./indexClient.js";
 import { getTmdbMetadata } from "./tmdb.js";
 import { BoundedCache } from "./cache.js";

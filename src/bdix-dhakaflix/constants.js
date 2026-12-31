@@ -6,10 +6,12 @@
 // Debug logging flag (disabled by default for production performance)
 export const DEBUG = false;
 
-// TMDB API Key: Configured with user's TMDB v3 API Key
+// TMDB API Key: single source of truth for the provider and the indexer.
+// NOTE: any key shipped in a public bundle is effectively public. Set
+// TMDB_API_KEY in the environment to override it for local/indexer runs.
 export const TMDB_API_KEY = "e80ea2a38c45dc7aaccf08b1babcd3a7";
 
-// Community reference fallback key used only if unconfigured and user enables fallback
+// Fallback key used automatically when TMDB_API_KEY is empty or a placeholder.
 export const FALLBACK_TMDB_KEY = "e6333b32409e02a4a6eba6fb7ff866bb";
 
 // Standard HTTP Headers for DhakaFlix BDIX Servers

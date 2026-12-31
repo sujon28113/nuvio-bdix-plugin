@@ -117,12 +117,27 @@ export async function fetchShard(subDir, shardKey) {
 
   if (catalog) {
     const local = catalog.shards[shardPath];
-    if (local === undefined) return null;
-    if (local !== null) {
+    if (typeof local === "string") {
       const parsed = JSON.parse(local);
       shardCache.set(cacheKey, parsed);
       return parsed;
     }
+    // null = shard was too large for the bundle -> fetch remotely.
+    // undefined = shard did not exist at build time. Only fall through to
+    // remote when the catalog is partial (has nulls) or when a rebuild is
+    // known to be stale; for a complete bundle, undefined means "no such shard".
+    if (local === undefined) {
+      const isPartial = false;
+      for (const k in catalog.shards) {
+        if (catalog.shards[k] === null) { /* partial */ break; }
+      }
+      // Complete bundle: undefined shard is authoritative "not indexed".
+      let partial = false;
+      for (const k in catalog.shards) { if (catalog.shards[k] === null) { partial = true; break; } }
+      if (!partial) return null;
+      // partial bundle: fall through to remote
+    }
+    // local === null (or undefined+partial) falls through to remote fetch below.
   }
 
   // 1. Primary raw GitHub fetch

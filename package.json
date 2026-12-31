@@ -9,7 +9,10 @@
     "test": "node test.js",
     "index:sample": "node scripts/index-catalog.js --sample",
     "index": "node scripts/index-catalog.js --resume",
-    "sync": "node scripts/index-catalog.js --resume && npm run build && git add index/ providers/ && git commit -m \"Update static catalog index\" && git push"
+    "index:apply-overrides": "node scripts/index-catalog.js --resume --apply-overrides",
+    "index:verify": "node scripts/index-catalog.js --resume",
+    "sync": "node scripts/index-catalog.js --resume && npm run build && git add index/ providers/ && git commit -m \"Update static catalog index\" && git push",
+    "index:watch": "node scripts/local-runner.js"
   },
   "keywords": [
     "nuvio",
