@@ -13,7 +13,7 @@ export class Lookup {
     this.canSchedule = typeof setTimeout === "function" && typeof clearTimeout === "function";
     this.stopped = new Promise(resolve => { this.resolveStop = resolve; });
     this.stats = {
-      indexed: false, tmdbMs: 0, tmdbCached: false, probes: {}, servers: {},
+      indexed: false, indexMs: 0, tmdbMs: 0, tmdbCached: false, probes: {}, servers: {},
       parseMs: 0, totalMs: 0, earlyFinish: false, deadlineHit: false, extended: false
     };
   }

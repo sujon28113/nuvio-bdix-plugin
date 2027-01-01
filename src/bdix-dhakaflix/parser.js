@@ -81,14 +81,24 @@ export function formatBytes(bytes) {
   return `${Math.round(kb)} KB`;
 }
 
+function resolutionIn(name) {
+  if (/\b(?:2160p|4k|uhd)\b/i.test(name)) return "4K";
+  if (/\b(?:1080p|1080i|fhd)\b/i.test(name)) return "1080p";
+  if (/\b720p\b/i.test(name)) return "720p";
+  if (/\b(?:480p|576p|sd)\b/i.test(name)) return "480p";
+  if (/\b(?:cam|hdcam|telesync|tc)\b/i.test(name)) return "CAM";
+  return null;
+}
+
 /**
- * Parses release metadata from file path/URL and optional size string/bytes.
+ * Parses release metadata from a file path, with optional values from the index.
  *
  * @param {string} filePathOrUrl
  * @param {number|string|null} [sizeInput=null]
+ * @param {string|null} [indexedQuality=null]
  * @returns {object} Extracted metadata
  */
-export function parseMediaMetadata(filePathOrUrl, sizeInput = null) {
+export function parseMediaMetadata(filePathOrUrl, sizeInput = null, indexedQuality = null) {
   let fullPath = filePathOrUrl || "";
   try {
     fullPath = decodeURIComponent(fullPath);
@@ -101,18 +111,16 @@ export function parseMediaMetadata(filePathOrUrl, sizeInput = null) {
   // ---------------------------------------------------------------------------
   // 1. Resolution
   // ---------------------------------------------------------------------------
-  let resolution = "HD";
-  if (/\b(2160p|4k|uhd)\b/i.test(searchStr)) {
-    resolution = "4K";
-  } else if (/\b(1080p|1080i|fhd)\b/i.test(searchStr)) {
-    resolution = "1080p";
-  } else if (/\b(720p)\b/i.test(searchStr)) {
-    resolution = "720p";
-  } else if (/\b(480p|576p|sd)\b/i.test(searchStr)) {
-    resolution = "480p";
-  } else if (/\b(cam|hdcam|telesync|tc)\b/i.test(searchStr)) {
-    resolution = "CAM";
-  }
+  const parentResolution = () => {
+    const folders = fullPath.split("/");
+    folders.pop();
+    while (folders.length) {
+      const resolved = resolutionIn(folders.pop());
+      if (resolved) return resolved;
+    }
+    return "HD";
+  };
+  const resolution = resolutionIn(fileStr) || resolutionIn(indexedQuality || "") || parentResolution();
 
   // ---------------------------------------------------------------------------
   // 2. Source

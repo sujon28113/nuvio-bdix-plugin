@@ -47,53 +47,66 @@ function getProvidersToBuild() {
     .map((d) => d.name);
 }
 
-// Episode paths repeat long encoded directories. Keep one copy of each
-// directory per TV shard and reconstruct only the episode being requested.
-function serializeShard(type, contents) {
-  const original = JSON.stringify(contents);
-  if (type !== "t") return original;
-
-  const directories = new Map();
-  for (const show of Object.values(contents)) {
-    for (const entries of Object.values(show)) {
-      for (const entry of entries) {
-        const path = entry[1];
-        const split = path.lastIndexOf("/") + 1;
-        if (!split) continue;
-        const directory = path.slice(0, split);
-        if (!directories.has(directory)) directories.set(directory, directories.size);
-        entry[1] = [directories.get(directory), path.slice(split)];
-      }
-    }
+// The individual-title budget gives selected movies and TV premieres a fast
+// path even when the corresponding catalog shard is too large for the bundle.
+function packTitles(candidates, budget) {
+  const entries = [];
+  for (const candidate of candidates.sort((a, b) => b.priority - a.priority || Number(a.id) - Number(b.id))) {
+    const json = JSON.stringify(candidate.id) + ":" + JSON.stringify(candidate.value);
+    const bytes = Buffer.byteLength(json) + 1;
+    if (bytes > budget) continue;
+    entries.push(json);
+    budget -= bytes;
   }
-  const compact = JSON.stringify({ ...contents, directories: Array.from(directories.keys()) });
-  return compact.length < original.length ? compact : original;
+  return "{" + entries.join(",") + "}";
 }
 
-// Nuvio can start a fresh JS runtime for each lookup. Keep small shards in
-// the bundle as strings so only the requested shard needs JSON parsing.
-// Larger catalogs retain the existing remote lookup for overflow shards.
 function buildCatalog() {
   const indexDir = path.join(__dirname, "index");
   const { hosts } = JSON.parse(fs.readFileSync(path.join(indexDir, "meta.json"), "utf8"));
   const shards = {};
-  let remaining = 128 * 1024;
+  const local = {};
+  let shardBudget = 128 * 1024;
   for (const type of ["m", "t"]) {
     const dir = path.join(indexDir, type);
+    const candidates = [];
     for (const file of fs.readdirSync(dir).sort()) {
       if (!/^[0-9]{2}\.json$/.test(file)) continue;
-      const data = serializeShard(type, JSON.parse(fs.readFileSync(path.join(dir, file), "utf8")));
-      const size = Buffer.byteLength(data);
-      const key = type + "/" + file;
-      if (size <= remaining) {
-        shards[key] = data;
-        remaining -= size;
-      } else {
-        shards[key] = null;
+      const json = fs.readFileSync(path.join(dir, file), "utf8");
+      const size = Buffer.byteLength(json);
+      const shardPath = type + "/" + file;
+      if (size <= shardBudget) {
+        shards[shardPath] = json;
+        shardBudget -= size;
+        continue;
+      }
+      shards[shardPath] = true;
+      const data = JSON.parse(json);
+      for (const [id, value] of Object.entries(data)) {
+        if (!/^\d+$/.test(id)) continue;
+        if (type === "m") {
+          if (!value.length) continue;
+          const hosts = new Set(value.map(([host]) => host)).size;
+          const top250 = value.some(([, href]) => href.includes("Top-250"));
+          const path = value[0][1].replace(/%28|%29|%20/gi, " ");
+          const name = path.slice(path.lastIndexOf("/") + 1);
+          const year = Number(name.match(/\b(?:19|20)\d{2}\b/)?.[0]) || 1900;
+          const priority = (top250 ? 200 : 0) + (year - 1900) + hosts * 8 + Math.min(8, value.length);
+          candidates.push({ id, value, priority });
+        } else {
+          const episodes = {};
+          for (const key of ["1-1", "1-2"]) {
+            if (value[key]?.length) episodes[key] = value[key];
+          }
+          if (!Object.keys(episodes).length) continue;
+          const priority = Math.min(100, Object.keys(value).length);
+          candidates.push({ id, value: episodes, priority });
+        }
       }
     }
+    local[type] = packTitles(candidates, 24 * 1024 - 2);
   }
-  return { hosts, shards };
+  return { hosts, shards, local };
 }
 
 async function buildProvider(providerName, shouldMinify = false) {

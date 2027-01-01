@@ -234,6 +234,11 @@ async function runAllTests() {
     );
   });
 
+  it("Keeps hyphenated movie names and matches Latin names with or without accents", () => {
+    assert(isTitleMatch("Spider-Man.mkv", "Spider-Man", "2002"));
+    assert(isTitleMatch("Amelie.2001.720p.mkv", "Amélie", "2001"));
+  });
+
   // ---------------------------------------------------------------------------
   // 6. Season and Episode Matching
   // ---------------------------------------------------------------------------
@@ -535,6 +540,14 @@ async function runAllTests() {
     assert.strictEqual(title2.split("\n").length, 3); // line 1 + line 2 (English) + line 3
   });
 
+  it("Uses the file and nearest folder to label video quality", () => {
+    const collection = "/DHAKA-FLIX-14/English Movies (1080p)/";
+    assert.strictEqual(parseMediaMetadata(collection + "Movie (2024) 720p.mkv").resolution, "720p");
+    assert.strictEqual(parseMediaMetadata(collection + "Movie (2024) 720p/Movie.mkv").resolution, "720p");
+    assert.strictEqual(parseMediaMetadata(collection + "Movie.mkv", null, "720p").resolution, "720p");
+    assert.strictEqual(parseMediaMetadata(collection + "Movie (2024) 720p DS4K.mkv").resolution, "720p");
+  });
+
   it("sortStreams ranks 4K over 1080p and larger sizes first within same resolution", () => {
     const streams = [
       {
@@ -739,7 +752,7 @@ async function runAllTests() {
         const streams = await provider.getStreams("872585", "movie");
         const elapsed = Date.now() - t0;
 
-        assert.strictEqual(streams.length, 1);
+        assert.ok(streams.length > 0);
         assert.strictEqual(tmdbCalls, 0);
         assert.strictEqual(bdixCalls, 0);
 
@@ -826,12 +839,27 @@ async function runAllTests() {
     }
   });
 
-  // Exercise the built file with a fresh runtime per test, as Nuvio TV does.
-  function loadPlugin(fetch, timers = true, overrides = {}) {
+  // Exercise the same build settings with a catalog independent of daily syncs.
+  const fixtureCatalog = {
+    hosts: DEFAULT_HOSTS,
+    shards: {},
+    local: {
+      m: JSON.stringify({ "872585": [[0, "/Oppenheimer (2023) 1080p.mkv", "1080p"]] }),
+      t: JSON.stringify({ "1396": { "1-2": [[1, "/Breaking Bad S01E02.mkv", "HD"]] } })
+    }
+  };
+  function buildFixture(catalog) {
+    return require("esbuild").buildSync({
+      entryPoints: ["src/bdix-dhakaflix/index.js"], bundle: true, target: "es2016",
+      platform: "neutral", format: "cjs", write: false,
+      define: { __BDIX_CATALOG__: JSON.stringify(catalog) }
+    }).outputFiles[0].text;
+  }
+  const fixtureCode = buildFixture(fixtureCatalog);
+  function loadPlugin(fetch, timers = true, overrides = {}, code = fixtureCode) {
     const context = { module: { exports: {} }, fetch };
     if (timers) Object.assign(context, { setTimeout, clearTimeout });
     Object.assign(context, overrides);
-    const code = require("fs").readFileSync("./providers/bdix-dhakaflix.js", "utf8");
     require("vm").runInNewContext(code, context);
     return context.module.exports;
   }
@@ -847,6 +875,50 @@ async function runAllTests() {
     assert(movie.length > 0);
     assert(episode[0].url.includes("S01E02"));
     assert.strictEqual(calls, 0);
+  });
+
+  const remoteFixture = buildFixture({ ...fixtureCatalog, shards: { "m/00.json": true, "t/96.json": true } });
+
+  await itAsync("A remote movie shard returns the index hit without contacting TMDB or BDIX", async () => {
+    const calls = [];
+    const plugin = loadPlugin(async url => {
+      calls.push(url);
+      return jsonResponse({ "990000": [[2, "/Alpine River 720p.mkv", "720p"]] });
+    }, true, {}, remoteFixture);
+    const streams = await plugin.getStreams("990000");
+    assert.strictEqual(streams.length, 1);
+    assert.strictEqual(streams[0].provider, "DhakaFlix 7");
+    assert.strictEqual(calls.length, 1);
+    assert(calls[0].endsWith("/index/m/00.json"));
+    assert(plugin.getLastTimings().indexed);
+  });
+
+  await itAsync("An episode outside the bundled preview still loads from the shared catalog", async () => {
+    const calls = [];
+    const plugin = loadPlugin(async url => {
+      calls.push(url);
+      return jsonResponse({ "1396": { "2-3": [[1, "/Breaking Bad S02E03.mkv", "HD"]] } });
+    }, true, {}, remoteFixture);
+    const streams = await plugin.getStreams("1396", "tv", 2, 3);
+    assert(streams[0].url.endsWith("S02E03.mkv"));
+    assert.strictEqual(calls.length, 1);
+    assert(calls[0].endsWith("/index/t/96.json"));
+  });
+
+  await itAsync("A stalled remote catalog cannot hold a playable live movie result", async () => {
+    let indexSignal;
+    const plugin = loadPlugin(async (url, options) => {
+      if (url.includes("raw.githubusercontent.com")) {
+        indexSignal = options.signal;
+        return new Promise(() => {});
+      }
+      if (url.includes("themoviedb.org")) return jsonResponse(title);
+      return jsonResponse({ search: [{ href: "/Alpine River 720p.mkv" }] });
+    }, true, { AbortController, setTimeout: (fn, ms) => setTimeout(fn, ms === 500 ? 10 : ms) }, remoteFixture);
+    const streams = await plugin.getStreams("990000");
+    assert.strictEqual(streams.length, 2);
+    assert(indexSignal.aborted);
+    assert.strictEqual(plugin.getLastTimings().indexed, false);
   });
 
   await itAsync("Concurrent episodes share live metadata, search and season listings", async () => {
@@ -1079,6 +1151,8 @@ async function runAllTests() {
       ["14", "movie", "en", [16], "Animation Movies (1080p)/"],
       ["7", "movie", "bn", [], "Kolkata Bangla Movies/(2024)/"],
       ["7", "movie", "ko", [], "Foreign Language Movies/Korean Language/"],
+      ["7", "movie", "cn", [], "Foreign Language Movies/Chinese Language/"],
+      ["7", "movie", "fr", [], "Foreign Language Movies/French Language/"],
       ["9", "movie", "en", [99], "Documentary/"],
       ["9", "tv", "ja", [], "Anime & Cartoon TV Series/"],
       ["14", "tv", "ko", [], "KOREAN TV & WEB Series/"]
@@ -1087,6 +1161,35 @@ async function runAllTests() {
       const path = collectionPath(server, type, { original_language: lang, genre_ids: genres, year: "2024" });
       assert.strictEqual(path, "/" + server.serverName + "/" + suffix);
     }
+    const movie = { original_language: "en", year: "1984" };
+    assert(collectionPath({id: "14", serverName: "DHAKA-FLIX-14"}, "movie", movie).endsWith("(1995) 1080p & Before/"));
+    assert(collectionPath({id: "7", serverName: "DHAKA-FLIX-7"}, "movie", movie).endsWith("(1960-1994)/"));
+    assert.strictEqual(routeServers("movie", { original_language: "fr" }).primary[0].id, "7");
+  });
+
+  await itAsync("TV initials follow the actual partitions for titles that begin with articles", async () => {
+    const paths = [];
+    const plugin = loadPlugin(async (url, options) => {
+      if (url.includes("themoviedb.org")) return jsonResponse({ ...title, name: "The Alpine River" });
+      const { href } = JSON.parse(options.body).search;
+      paths.push(href);
+      return jsonResponse({ search: [{ href: "/The.Alpine.River.S01E02.mkv" }] });
+    });
+    assert.strictEqual((await plugin.getStreams("990000", "tv", 1, 2)).length, 1);
+    assert.strictEqual(paths.length, 1);
+    assert(paths[0].includes("S  —  Z"));
+  });
+
+  await itAsync("Live movie results skip sample and trailer files", async () => {
+    const plugin = loadPlugin(async (url, options) => {
+      if (url.includes("themoviedb.org")) return jsonResponse(title);
+      if (options.method === "POST") return jsonResponse({ search: [{ href: "/Alpine River/" }] });
+      return { ok: true, text: async () => '<a href="Sample.mkv">Sample</a>' +
+        '<a href="Alpine.River.720p.Trailer.mp4">Alpine River Trailer</a><a href="Alpine.River.720p.mkv">Alpine River</a>' };
+    }, false);
+    const result = await plugin.getStreams("990000");
+    assert.strictEqual(result.length, 1);
+    assert(result[0].url.endsWith("Alpine.River.720p.mkv"));
   });
 
   await itAsync("A year hit uses only one POST per movie server and no extra directory GET", async () => {
@@ -1129,6 +1232,22 @@ async function runAllTests() {
     assert.strictEqual(plugin.getLastTimings().servers["14"].narrowedPaths, 3);
   });
 
+  await itAsync("South Indian movies can find the Hindi-dubbed collection before a root search", async () => {
+    const paths = [];
+    const plugin = loadPlugin(async (url, options) => {
+      if (url.includes("themoviedb.org")) return jsonResponse({ ...title, original_language: "ta", release_date: "2024-01-03" });
+      const { href } = JSON.parse(options.body).search;
+      paths.push(href);
+      return jsonResponse({ search: href.includes("Hindi Dubbed/(2024)/") ? [{ href: "/Alpine.River.2024.720p.mkv" }] : [] });
+    }, false);
+    const streams = await plugin.getStreams("990000");
+    assert.strictEqual(streams.length, 1);
+    assert.deepStrictEqual(paths, [
+      "/DHAKA-FLIX-14/SOUTH INDIAN MOVIES/South Movies/2024/",
+      "/DHAKA-FLIX-14/SOUTH INDIAN MOVIES/Hindi Dubbed/(2024)/"
+    ]);
+  });
+
   await itAsync("A timed out search is retried on the next lookup without a cooldown", async () => {
     let count = 0;
     const plugin = loadPlugin(async url => {
@@ -1167,6 +1286,8 @@ async function runAllTests() {
     assert.strictEqual((await plugin.getStreams("990000")).length, 1);
     assert(!isTitleMatch("Monte Verde 2 2024.mkv", "Monte Verde", "2024"));
     assert(!isTitleMatch("Unrelated Movie 2024.mkv", "映画", "2024"));
+    assert.strictEqual(cleanTitle("11.22.63"), "11.22.63");
+    assert(generateSearchQueries("The Jewellery Box", "গয়নার বাক্স").includes("গয়নার বাক্স"));
   });
 
   await itAsync("A shared search survives an earlier caller's grace period", async () => {

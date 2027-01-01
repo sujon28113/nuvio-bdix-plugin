@@ -15,7 +15,7 @@ import { lookupStaticIndex } from "./indexClient.js";
 import { getTmdbMetadata } from "./tmdb.js";
 import { BoundedCache } from "./cache.js";
 import { Lookup, getLastTimings } from "./lookup.js";
-import { routeServers, collectionPath } from "./routing.js";
+import { routeServers, collectionPath, alternateMovieCollection } from "./routing.js";
 import { parseMediaMetadata, formatStreamTitle, sortStreams } from "./parser.js";
 import {
   generateSearchQueries,
@@ -77,90 +77,96 @@ async function getStreams(tmdbId, mediaType = "movie", season = null, episode = 
       }
     }
 
-    // =========================================================================
-    // Check the bundled catalog before making any live requests.
-    // =========================================================================
-    try {
-      const staticStreams = await lookupStaticIndex(
-        tmdbId,
-        type,
-        targetSeason,
-        targetEpisode
-      );
-      if (staticStreams && staticStreams.length > 0) {
-        if (DEBUG) {
-          console.log(
-            `[DhakaFlix] ⚡ Fast-path hit! Returning ${staticStreams.length} stream(s) instantly`
-          );
-        }
-        lookup.stats.indexed = true;
-        return staticStreams;
-      }
-    } catch (indexErr) {
-      if (DEBUG) {
-        console.log(`[DhakaFlix] Static index fast-path error: ${indexErr.message}`);
-      }
-    }
-
-    // =========================================================================
-    // FALLBACK: Live BDIX Scraper
-    // =========================================================================
-    if (DEBUG) {
-      console.log(`[DhakaFlix] Fallback: Executing live BDIX scraper for ${type} ${tmdbId}...`);
-    }
-
-    // 3. Validate TMDB API Key for live search
-    let apiKey = TMDB_API_KEY;
-    if (!apiKey || apiKey === "YOUR_TMDB_API_KEY_HERE") {
-      if (FALLBACK_TMDB_KEY) {
-        apiKey = FALLBACK_TMDB_KEY;
-      } else {
-        console.error(
-          "[DhakaFlix] ERROR: TMDB_API_KEY is not configured! Please set a valid TMDB v3 API key."
-        );
-        return [];
-      }
-    }
-
-    // 4. Resolve TMDB ID to Title, Year, Language, and Genres (cached)
-    lookup.startLive();
-    probeRecoveringHosts(type, lookup);
-    const start = Date.now();
-    const meta = await getTmdbMetadata(tmdbId, type, apiKey, lookup);
-    lookup.stats.tmdbMs = Date.now() - start;
-    if (lookup.closed()) return [];
-    if (!meta || !meta.title) {
-      console.error(`[DhakaFlix] Failed to resolve TMDB metadata for ${type} ${tmdbId}`);
-      return [];
-    }
-
-    // Prefer the host that last supplied an episode for this series.
-    const searchQueries = generateSearchQueries(meta.title, meta.original_title, type === "movie" ? meta.year : null);
-    if (!searchQueries.length) return [];
-    const preferred = type === "tv" ? showHosts.get(String(tmdbId)) : null;
-
-    const { primary, fallback } = routeServers(type, meta);
-
-    // A failed recovery probe deprioritizes a host, but cannot exclude it.
-    for (const server of primary.slice()) {
-      const probe = lookup.stats.probes[server.id];
-      if (primary.length > 1 && probe && (!probe.status || probe.status >= 500)) {
-        fallback.push(primary.splice(primary.indexOf(server), 1)[0]);
-      }
-    }
-    if (preferred) {
-      const group = primary.includes(preferred) ? primary : fallback;
-      const index = group.indexOf(preferred);
-      if (index >= 0) primary.unshift(group.splice(index, 1)[0]);
-    }
-    return await searchGroup(primary, fallback, searchQueries, type, meta,
-      targetSeason, targetEpisode, String(tmdbId), lookup);
+    return await resolveStreams(tmdbId, type, targetSeason, targetEpisode, lookup);
   } catch (error) {
     console.error(`[DhakaFlix] Unexpected error in getStreams: ${error.message}`);
     return [];
   } finally {
     lookup.finish();
   }
+}
+
+// Give the bundled/remote catalog a head start. A slow index and a live
+// search can finish independently on bridges with working timers.
+const INDEX_HEAD_START_MS = 500;
+
+async function resolveStreams(tmdbId, type, season, episode, lookup) {
+  const started = Date.now();
+  const indexed = lookupStaticIndex(tmdbId, type, season, episode, lookup).then(streams => {
+    lookup.stats.indexMs = Date.now() - started;
+    return streams;
+  });
+  let timer;
+  let initial;
+  try {
+    initial = lookup.canSchedule ? await Promise.race([
+      indexed, new Promise(resolve => { timer = setTimeout(resolve, INDEX_HEAD_START_MS); })
+    ]) : await indexed;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+  if (initial?.length) {
+    lookup.stats.indexed = true;
+    return initial;
+  }
+  const live = searchLive(tmdbId, type, season, episode, lookup).catch(error => {
+    if (DEBUG) console.log(`[DhakaFlix] Live search error: ${error.message}`);
+    return [];
+  });
+  if (initial) return live;
+
+  const winner = await Promise.race([
+    indexed.then(streams => ({ streams, indexed: true })),
+    live.then(streams => ({ streams, indexed: false }))
+  ]);
+  if (winner.streams.length) {
+    lookup.stats.indexed = winner.indexed;
+    return winner.streams;
+  }
+  const streams = await (winner.indexed ? live : indexed);
+  lookup.stats.indexed = !winner.indexed && streams.length > 0;
+  return streams;
+}
+
+async function searchLive(tmdbId, type, targetSeason, targetEpisode, lookup) {
+  const apiKey = TMDB_API_KEY && TMDB_API_KEY !== "YOUR_TMDB_API_KEY_HERE" ? TMDB_API_KEY : FALLBACK_TMDB_KEY;
+  if (!apiKey) {
+    console.error("[DhakaFlix] A TMDB v3 API key is required for live search.");
+    return [];
+  }
+
+  lookup.startLive();
+  probeRecoveringHosts(type, lookup);
+  const start = Date.now();
+  const meta = await getTmdbMetadata(tmdbId, type, apiKey, lookup);
+  lookup.stats.tmdbMs = Date.now() - start;
+  if (lookup.closed()) return [];
+  if (!meta || !meta.title) {
+    console.error(`[DhakaFlix] Failed to resolve TMDB metadata for ${type} ${tmdbId}`);
+    return [];
+  }
+
+  // Prefer the host that last supplied an episode for this series.
+  const searchQueries = generateSearchQueries(meta.title, meta.original_title, type === "movie" ? meta.year : null);
+  if (!searchQueries.length) return [];
+  const preferred = type === "tv" ? showHosts.get(String(tmdbId)) : null;
+
+  const { primary, fallback } = routeServers(type, meta);
+
+  // A failed recovery probe deprioritizes a host, but cannot exclude it.
+  for (const server of primary.slice()) {
+    const probe = lookup.stats.probes[server.id];
+    if (primary.length > 1 && probe && (!probe.status || probe.status >= 500)) {
+      fallback.push(primary.splice(primary.indexOf(server), 1)[0]);
+    }
+  }
+  if (preferred) {
+    const group = primary.includes(preferred) ? primary : fallback;
+    const index = group.indexOf(preferred);
+    if (index >= 0) primary.unshift(group.splice(index, 1)[0]);
+  }
+  return searchGroup(primary, fallback, searchQueries, type, meta,
+    targetSeason, targetEpisode, String(tmdbId), lookup);
 }
 
 // Once a playable match exists, allow nearby quality variants to arrive
@@ -220,10 +226,18 @@ async function searchGroup(primary, fallback, queries, type, meta, season, episo
 
     try {
       await attempt(queries[0], path);
+      if (type === "movie" && !streams.size && !lookup.closed() && stats.status === "pending") {
+        const alternate = alternateMovieCollection(server, meta);
+        if (alternate) {
+          stats.narrowedPaths++;
+          await attempt(queries[0], alternate);
+        }
+      }
       // Adjacent years cover differing festival and theatrical release dates.
       // Only spend the extra round after a quick miss on an async bridge.
       if (canSchedule && !streams.size && !lookup.closed() && type === "movie" &&
-          /^(19|20)\d{2}$/.test(meta.year) && path.includes(meta.year)) {
+          /^(19|20)\d{2}$/.test(meta.year) && path.includes(meta.year) &&
+          !/(?:Before|-\d{4}\))\/$/.test(path)) {
         if (stats.status === "pending" && Date.now() - start < BACKUP_DELAY_MS &&
             lookup.deadline - Date.now() > 1000) {
           stats.narrowedPaths += 2;
@@ -303,6 +317,12 @@ function matchesTitle(name, meta, type) {
      isTitleMatch(name, meta.original_title, year, type));
 }
 
+function isMovieExtra(name, meta) {
+  const extra = /(?:^|[. _-])(?:sample|trailer|teaser)(?:[. _-]*\d{1,2})?$/i;
+  const stem = name.replace(/\.[a-z0-9]{2,4}$/i, "");
+  return extra.test(stem) && !extra.test(meta.title) && !extra.test(meta.original_title || "");
+}
+
 async function processMovieItems(server, items, meta, collect, lookup) {
   const streams = [];
   const candidateFolders = [];
@@ -313,7 +333,7 @@ async function processMovieItems(server, items, meta, collect, lookup) {
 
     // Case A: Direct video file returned by h5ai search
     if (isVideoFile(item.href)) {
-      if (matchesTitle(rawName, meta, "movie")) {
+      if (!isMovieExtra(rawName, meta) && matchesTitle(rawName, meta, "movie")) {
         addStreamResult(server, streams, rawName, item.href, item.size);
       }
       continue;
@@ -344,7 +364,7 @@ async function processMovieItems(server, items, meta, collect, lookup) {
     const { files } = await fetchDirectoryEntries(server, folder.href, lookup);
     const matches = [];
     for (const file of files) {
-      if (isVideoFile(file.href)) {
+      if (isVideoFile(file.href) && !isMovieExtra(file.name, meta)) {
         addStreamResult(server, matches, file.name, file.href, file.size);
       }
     }

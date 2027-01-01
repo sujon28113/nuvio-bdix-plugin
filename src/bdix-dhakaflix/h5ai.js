@@ -29,12 +29,8 @@ import { isHostDead, markHostDead, markHostAlive, needsProbe, recordProbe } from
  */
 export function getServerSearchHref(server, title) {
   if (server.id === "12" && title) {
-    let clean = title.trim();
-    if (/^the\s+/i.test(clean)) clean = clean.substring(4).trim();
-    else if (/^a\s+/i.test(clean)) clean = clean.substring(2).trim();
-    else if (/^an\s+/i.test(clean)) clean = clean.substring(3).trim();
-
-    const firstChar = clean.charAt(0).toUpperCase();
+    // The mount files "The..." under T and "A..."/"An..." under A.
+    const firstChar = title.trim().charAt(0).toUpperCase();
     if (/[0-9]/.test(firstChar)) {
       return `/DHAKA-FLIX-12/TV-WEB-Series/TV Series ★  0  —  9/`;
     }
@@ -319,6 +315,13 @@ const KNOWN_MEDIA_TAGS = new Set([
 
 const STOP_WORDS = new Set(["the", "a", "an", "of", "and", "in", "to", "for", "with", "by", "part", "vol"]);
 
+function titleTokens(name) {
+  return name.toLowerCase()
+    .replace(/[\u00c0-\u024f]/g, letter => letter.normalize("NFD").replace(/[\u0300-\u036f]/g, ""))
+    .replace(/[^a-z0-9\u0400-\u052f\u0600-\u06ff\u0900-\u0dff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/g, " ")
+    .split(/\s+/).filter(Boolean);
+}
+
 /**
  * Validates if candidate name matches target media title.
  * Prevents false positives while accurately matching TV shows and movies.
@@ -334,20 +337,11 @@ export function isTitleMatch(candidateName, targetTitle, targetYear, mediaType =
 
   if (mediaType === "movie" && (FULL_EPISODE.test(candidateName) || CROSS_EPISODE.test(candidateName))) return false;
 
-  // Clean trailing release group at end (e.g. -MsMod, -mkvC)
-  const cleanCand = candidateName.replace(/^\d{1,3}\.\s+/, "").replace(/-[a-zA-Z0-9]+(\.[a-zA-Z0-9]+)?$/, "");
-
-  let candTokens = cleanCand
-    .toLowerCase()
-    .replace(/[^a-z0-9\u0900-\u0dff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/g, " ")
-    .split(/\s+/)
-    .filter(Boolean);
-
-  const targetTokens = targetTitle
-    .toLowerCase()
-    .replace(/[^a-z0-9\u0900-\u0dff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/g, " ")
-    .split(/\s+/)
-    .filter(Boolean);
+  const cleanCand = candidateName.replace(/^\d{1,3}\.\s+/, "")
+    .replace(/\.(?:mkv|mp4|avi|m4v|webm|ts)$/i, "")
+    .replace(/\s+-[a-z0-9]+$/i, "");
+  let candTokens = titleTokens(cleanCand);
+  const targetTokens = titleTokens(targetTitle);
 
   if (!targetTokens.length) return false;
 

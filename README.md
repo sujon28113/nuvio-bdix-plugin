@@ -39,6 +39,8 @@ DhakaFlix partitions its media library across multiple dedicated BDIX servers ru
 > [!NOTE]
 > DhakaFlix servers operate over Bangladesh Internet Exchange (BDIX) peering networks. Your device or ISP must have access to BDIX routes (or a mapped BDIX proxy/VPN) to reach these private IP ranges (`172.16.50.x`).
 
+Nuvio can resolve titles included in the provider bundle without a lookup request. Other indexed titles use the published catalog shards and reuse them in memory during the session. On runtimes with timers, a slow remote index lookup gives live BDIX search a chance to return first.
+
 ---
 
 ### 2. Search & Directory API Protocol

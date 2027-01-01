@@ -1,7 +1,7 @@
 // The build includes a bounded snapshot. Source-only consumers and shards
 // beyond the build budget use the original GitHub and CDN endpoints.
-import { USER_AGENT, DEBUG } from "./constants.js";
-import { normalizeStreamUrl, fetchData } from "./utils.js";
+import { USER_AGENT, DEBUG, SERVERS } from "./constants.js";
+import { normalizeStreamUrl, fetchData, isVideoFile } from "./utils.js";
 import { parseMediaMetadata, formatStreamTitle, sortStreams } from "./parser.js";
 import { BoundedCache } from "./cache.js";
 
@@ -18,19 +18,8 @@ export const PRIMARY_INDEX_BASE = `https://raw.githubusercontent.com/${GITHUB_OW
 export const CDN_INDEX_BASE = `https://cdn.jsdelivr.net/gh/${GITHUB_OWNER}/${GITHUB_REPO}@${GITHUB_BRANCH}/index`;
 
 // Known DhakaFlix server hosts mapping to hostIndex [0, 1, 2, 3]
-export const DEFAULT_HOSTS = [
-  "http://172.16.50.14", // 0: Server 14
-  "http://172.16.50.12", // 1: Server 12
-  "http://172.16.50.7",  // 2: Server 7
-  "http://172.16.50.9"   // 3: Server 9
-];
-
-const SERVER_NAMES = {
-  "http://172.16.50.14": "DhakaFlix 14",
-  "http://172.16.50.12": "DhakaFlix 12",
-  "http://172.16.50.7": "DhakaFlix 7",
-  "http://172.16.50.9": "DhakaFlix 9"
-};
+export const DEFAULT_HOSTS = SERVERS.map(server => server.mainUrl);
+const SERVER_NAMES = new Map(SERVERS.map(server => [server.mainUrl, server.name]));
 
 // =============================================================================
 // IN-MEMORY LRU CACHING (Hermes-safe, bounded)
@@ -38,7 +27,10 @@ const SERVER_NAMES = {
 
 // Shard cache: holds up to 15 shards with 30-minute TTL
 const catalog = typeof __BDIX_CATALOG__ === "undefined" ? null : __BDIX_CATALOG__;
+const localTitles = {};
 const shardCache = new BoundedCache(15, 30 * 60 * 1000);
+const INDEX_PRIMARY_MS = 1250;
+const INDEX_BACKUP_MS = 850;
 
 // Meta cache: single item, 30-minute TTL
 let cachedMeta = null;
@@ -60,9 +52,9 @@ export function getShardKey(tmdbId) {
 /**
  * Lightweight fetch helper with timeout
  */
-async function fetchIndexJson(url, timeoutMs = 3500) {
+async function fetchIndexJson(url, timeoutMs, lookup) {
   try {
-    return await fetchData(url, { headers: { Accept: "application/json" } }, timeoutMs);
+    return await fetchData(url, { headers: { Accept: "application/json" } }, timeoutMs, "json", lookup);
   } catch {
     return null;
   }
@@ -71,7 +63,7 @@ async function fetchIndexJson(url, timeoutMs = 3500) {
 /**
  * Fetches index/meta.json with CDN fallback and in-memory caching
  */
-export async function getIndexMeta() {
+export async function getIndexMeta(lookup) {
   if (catalog) return catalog;
   const now = Date.now();
   if (cachedMeta && now < metaExpiry) {
@@ -79,11 +71,11 @@ export async function getIndexMeta() {
   }
 
   // 1. Try primary GitHub raw URL
-  let meta = await fetchIndexJson(`${PRIMARY_INDEX_BASE}/meta.json`, 3000);
+  let meta = await fetchIndexJson(`${PRIMARY_INDEX_BASE}/meta.json`, INDEX_PRIMARY_MS, lookup);
 
   // 2. Try CDN fallback
   if (!meta) {
-    meta = await fetchIndexJson(`${CDN_INDEX_BASE}/meta.json`, 3500);
+    meta = await fetchIndexJson(`${CDN_INDEX_BASE}/meta.json`, INDEX_BACKUP_MS, lookup);
   }
 
   if (meta && Array.isArray(meta.hosts)) {
@@ -106,7 +98,7 @@ export async function getIndexMeta() {
  * @param {string} shardKey - "00" through "99"
  * @returns {Promise<object|null>}
  */
-export async function fetchShard(subDir, shardKey) {
+export async function fetchShard(subDir, shardKey, lookup) {
   const cacheKey = `shard_${subDir}_${shardKey}`;
   const cached = shardCache.get(cacheKey);
   if (cached) {
@@ -114,38 +106,22 @@ export async function fetchShard(subDir, shardKey) {
   }
 
   const shardPath = `${subDir}/${shardKey}.json`;
-
   if (catalog) {
-    const local = catalog.shards[shardPath];
-    if (typeof local === "string") {
-      const parsed = JSON.parse(local);
+    const bundled = catalog.shards[shardPath];
+    if (!bundled) return null;
+    if (typeof bundled === "string") {
+      const parsed = JSON.parse(bundled);
       shardCache.set(cacheKey, parsed);
       return parsed;
     }
-    // null = shard was too large for the bundle -> fetch remotely.
-    // undefined = shard did not exist at build time. Only fall through to
-    // remote when the catalog is partial (has nulls) or when a rebuild is
-    // known to be stale; for a complete bundle, undefined means "no such shard".
-    if (local === undefined) {
-      const isPartial = false;
-      for (const k in catalog.shards) {
-        if (catalog.shards[k] === null) { /* partial */ break; }
-      }
-      // Complete bundle: undefined shard is authoritative "not indexed".
-      let partial = false;
-      for (const k in catalog.shards) { if (catalog.shards[k] === null) { partial = true; break; } }
-      if (!partial) return null;
-      // partial bundle: fall through to remote
-    }
-    // local === null (or undefined+partial) falls through to remote fetch below.
   }
 
   // 1. Primary raw GitHub fetch
-  let data = await fetchIndexJson(`${PRIMARY_INDEX_BASE}/${shardPath}`, 3500);
+  let data = await fetchIndexJson(`${PRIMARY_INDEX_BASE}/${shardPath}`, INDEX_PRIMARY_MS, lookup);
 
   // 2. Secondary jsDelivr CDN fetch
   if (!data) {
-    data = await fetchIndexJson(`${CDN_INDEX_BASE}/${shardPath}`, 3500);
+    data = await fetchIndexJson(`${CDN_INDEX_BASE}/${shardPath}`, INDEX_BACKUP_MS, lookup);
   }
 
   if (data && typeof data === "object") {
@@ -165,7 +141,7 @@ export async function fetchShard(subDir, shardKey) {
  * @param {number|null} [episode=null]
  * @returns {Promise<Array<object>>} Nuvio stream objects or empty array on miss
  */
-export async function lookupStaticIndex(tmdbId, mediaType = "movie", season = null, episode = null) {
+export async function lookupStaticIndex(tmdbId, mediaType = "movie", season = null, episode = null, lookup) {
   if (!tmdbId) return [];
 
   const type = mediaType === "tv" || mediaType === "series" ? "tv" : "movie";
@@ -173,23 +149,18 @@ export async function lookupStaticIndex(tmdbId, mediaType = "movie", season = nu
   const subDir = type === "movie" ? "m" : "t";
 
   try {
-    const shard = await fetchShard(subDir, shardKey);
-    if (!shard) {
-      if (DEBUG) console.log(`[DhakaFlix Index] Shard ${subDir}/${shardKey}.json not found or unreachable.`);
-      return [];
+    const id = String(tmdbId);
+    const episodeKey = `${season}-${episode}`;
+    const entriesFor = titles => type === "movie" ? titles?.[id] : titles?.[id]?.[episodeKey];
+    if (catalog?.local?.[subDir] && !localTitles[subDir]) {
+      localTitles[subDir] = JSON.parse(catalog.local[subDir]);
     }
-
-    const idStr = String(tmdbId);
-    let entries = null;
-
-    if (type === "movie") {
-      entries = shard[idStr];
-    } else {
-      const showData = shard[idStr];
-      if (showData && season != null && episode != null) {
-        const epKey = `${season}-${episode}`;
-        entries = showData[epKey];
-      }
+    let entries = entriesFor(localTitles[subDir]);
+    let directories;
+    if (!entries?.length) {
+      const shard = await fetchShard(subDir, shardKey, lookup);
+      entries = entriesFor(shard);
+      directories = shard?.directories;
     }
 
     if (!entries || !Array.isArray(entries) || entries.length === 0) {
@@ -198,30 +169,25 @@ export async function lookupStaticIndex(tmdbId, mediaType = "movie", season = nu
     }
 
     // Get hosts mapping
-    const meta = await getIndexMeta();
+    const meta = await getIndexMeta(lookup);
     const hosts = (meta && meta.hosts) || DEFAULT_HOSTS;
 
     const streams = [];
+    const seen = new Set();
 
     for (const entry of entries) {
-      // Entry format: [hostIndex, relativePath, quality, size]
-      const hostIndex = entry[0];
-      // Only bundled TV shards use directory references. Remote shards
-      // keep the original full path format.
-      const path = entry[1];
-      const relativePath = Array.isArray(path) ? shard.directories[path[0]] + path[1] : path;
-      const quality = entry[2] || "HD";
-      const size = entry[3] || null;
-
-      const host = hosts[hostIndex] || DEFAULT_HOSTS[hostIndex] || "http://172.16.50.14";
-      const serverName = SERVER_NAMES[host] || `DhakaFlix`;
+      if (!Array.isArray(entry)) continue;
+      const [hostIndex, path, quality, size] = entry;
+      const relativePath = Array.isArray(path) && directories?.[path[0]] ? directories[path[0]] + path[1] : path;
+      const host = hosts[hostIndex];
+      if (!host || typeof relativePath !== "string" || !relativePath.startsWith("/") || !isVideoFile(relativePath)) continue;
+      const serverName = SERVER_NAMES.get(host) || "DhakaFlix";
       const directUrl = normalizeStreamUrl(host, relativePath);
+      if (seen.has(directUrl)) continue;
+      seen.add(directUrl);
 
       // Parse rich release metadata dynamically from relativePath and shard size
-      const meta = parseMediaMetadata(relativePath, size);
-      if (quality && meta.resolution === "HD" && quality !== "HD") {
-        meta.resolution = quality;
-      }
+      const meta = parseMediaMetadata(relativePath, size, quality);
 
       const streamObj = {
         name: "DhakaFlix ⚡",

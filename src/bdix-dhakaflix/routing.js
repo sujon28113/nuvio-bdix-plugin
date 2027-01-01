@@ -6,6 +6,15 @@
 
 import { SERVERS } from "./constants.js";
 
+const FOREIGN_FOLDERS = {
+  cn: "Chinese Language", zh: "Chinese Language", da: "Danish Language", de: "German Language",
+  es: "Spanish Language", fa: "Iranian Movies", fr: "French Language", id: "Indonesian Language",
+  it: "Italian Movie", ja: "Japanese Language", ko: "Korean Language", nl: "Dutch Language",
+  no: "Norwegian Language", pl: "Polish Language", pt: "Brazilian Movie", ru: "Russian Language",
+  sv: "Swedish Language", th: "Thai Language", tr: "Turkish Language", ur: "Pakistani Movie"
+};
+const SOUTH_INDIAN = ["ta", "te", "ml", "kn"];
+
 /**
  * Returns an ordered array of server objects to query based on mediaType,
  * TMDB original_language, and genre_ids.
@@ -31,9 +40,8 @@ export function routeServers(mediaType, meta) {
     // Server 9: Anime Movies & Documentaries
 
     if (isAnimation) {
-      // Animation / Anime movie
-      primaryIds = ["14", "9"];
-      fallbackIds = ["7"];
+      primaryIds = ["14", "7"];
+      fallbackIds = ["9"];
     } else if (genres.includes(99)) {
       // Documentaries have a dedicated collection on server 9.
       primaryIds = ["9", "14"];
@@ -41,9 +49,9 @@ export function routeServers(mediaType, meta) {
     } else if (lang === "bn") {
       // Server 7 carries Bangla films. Order matters on blocking TV bridges.
       primaryIds = ["7", "14"];
-    } else if (["en", "hi", "ta", "te", "ml", "kn"].includes(lang)) {
+    } else if (lang === "en" || lang === "hi" || SOUTH_INDIAN.includes(lang)) {
       primaryIds = ["14", "7"];
-    } else if (["ja", "ko", "zh"].includes(lang)) {
+    } else if (Object.prototype.hasOwnProperty.call(FOREIGN_FOLDERS, lang)) {
       // Foreign language
       primaryIds = ["7", "14"];
       fallbackIds = ["9"];
@@ -57,10 +65,10 @@ export function routeServers(mediaType, meta) {
     // Server 14: Korean TV & WEB Series
     // Server 9: Anime & Cartoon TV Series, Korean TV, WWE & TV Specials
 
-    if (lang === "ko" || /korean/i.test(meta.title || "")) {
+    if (lang === "ko") {
       // Korean Drama / Web Series
-      primaryIds = ["14", "9"];
-      fallbackIds = ["12"];
+      primaryIds = ["14"];
+      fallbackIds = ["12", "9"];
     } else if (isAnimation || lang === "ja") {
       // Anime & Cartoon series
       primaryIds = ["9", "12"];
@@ -92,7 +100,7 @@ export function routeServers(mediaType, meta) {
 // Start with the most specific known collection. Root searches still cover
 // dubbed copies and older directories without a burst of speculative POSTs.
 export function collectionPath(server, type, meta) {
-  const lang = meta.original_language;
+  const lang = (meta.original_language || "").toLowerCase();
   const year = /^\d{4}$/.test(meta.year) ? meta.year : null;
   const root = "/" + server.serverName + "/";
   const genres = meta.genre_ids || [];
@@ -108,18 +116,32 @@ export function collectionPath(server, type, meta) {
   }
   if (server.id === "14") {
     if (genres.includes(16)) return root + "Animation Movies (1080p)/";
-    if (year && lang === "en") return root + "English Movies (1080p)/(" + year + ") 1080p/";
-    if (year && lang === "hi") return root + "Hindi Movies/(" + year + ")/";
-    if (year && ["ta", "te", "ml", "kn"].includes(lang)) {
-      return root + "SOUTH INDIAN MOVIES/South Movies/" + year + "/";
+    if (year && lang === "en") return root + "English Movies (1080p)/" + (year <= 1995 ? "(1995) 1080p & Before" : "(" + year + ") 1080p") + "/";
+    if (year && lang === "hi") return root + "Hindi Movies/" + (year <= 1995 ? "(1995) & Before" : "(" + year + ")") + "/";
+    if (year && SOUTH_INDIAN.includes(lang)) {
+      return root + "SOUTH INDIAN MOVIES/South Movies/" + (year <= 2000 ? "2000 & Before" : year) + "/";
     }
   }
   if (server.id === "7") {
-    if (year && lang === "bn") return root + "Kolkata Bangla Movies/(" + year + ")/";
-    if (year && lang === "en") return root + "English Movies/(" + year + ")/";
-    const folders = { ko: "Korean Language", ja: "Japanese Language", zh: "Chinese Language", ur: "Pakistani Movie" };
-    if (folders[lang]) return root + "Foreign Language Movies/" + folders[lang] + "/";
+    if (year && lang === "bn") {
+      const bucket = year <= 1999 ? "(1999) & Before/" : "(" + year + ")/";
+      return root + "Kolkata Bangla Movies/" + bucket;
+    }
+    if (year && lang === "en") return root + "English Movies/" + (year <= 1994 ? "(1960-1994)" : "(" + year + ")") + "/";
+    if (Object.prototype.hasOwnProperty.call(FOREIGN_FOLDERS, lang)) {
+      return root + "Foreign Language Movies/" + FOREIGN_FOLDERS[lang] + "/";
+    }
   }
   if (server.id === "9" && genres.includes(99)) return root + "Documentary/";
   return root;
+}
+
+export function alternateMovieCollection(server, meta) {
+  if (server.id !== "14") return null;
+  const root = "/" + server.serverName + "/";
+  const genres = meta.genre_ids || [];
+  if (genres.includes(16)) return root + "Animation Movies/";
+  if (!/^\d{4}$/.test(meta.year) || !SOUTH_INDIAN.includes(meta.original_language)) return null;
+  const year = meta.year <= 2009 ? "(2009) & Before" : "(" + meta.year + ")";
+  return root + "SOUTH INDIAN MOVIES/Hindi Dubbed/" + year + "/";
 }

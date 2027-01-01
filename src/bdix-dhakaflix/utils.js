@@ -17,7 +17,7 @@ import { VIDEO_EXTENSIONS, REQUEST_TIMEOUT_MS, USER_AGENT } from "./constants.js
 export function cleanTitle(title) {
   if (!title) return "";
   return title
-    .replace(/^\d{1,3}\.\s*/, "")
+    .replace(/^\d{1,3}\.\s+/, "")
     .replace(/\s*\([^)]*?\d{4}.*?\).*$/, "")
     .replace(/\s+/g, " ")
     .trim();
@@ -241,7 +241,7 @@ export function generateSearchQueries(title, originalTitle, year) {
   // Add original title if different
   if (originalTitle && originalTitle !== title) {
     const cleanOrig = cleanTitle(originalTitle);
-    if (cleanOrig && /^[\x00-\x7F]*$/.test(cleanOrig)) {
+    if (cleanOrig) {
       queries.add(cleanOrig);
     }
   }
